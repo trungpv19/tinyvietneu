@@ -1,3 +1,4 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // What the int8 transformer layers run here (acoustic.ts, backbone.ts) are made of, computed
 // as the ONNX graphs compute them, so that the outputs match ONNX Runtime's:
 // - DynamicQuantizeLinear: the input of an int8 MatMul to uint8 with one scale and zero
@@ -6,6 +7,7 @@
 //   sums (simd.ts qgemv), then scaled back to float;
 // - RMSNorm, with the float32 rounding of the graph's Pow, ReduceMean, Sqrt and Div.
 
+import type { ArenaTensors } from './model-pack';
 import type { OnnxTensor } from './onnx';
 import type { PackedLinear, SimdArena } from './simd';
 
@@ -95,6 +97,12 @@ export function int8LinearJs(arena: SimdArena, L: Linear, input: Float32Array, r
     arena.qgemv(q16.subarray(r * L.k, (r + 1) * L.k), L.w, L.k, L.n, acc);
     for (let j = 0; j < L.n; j++) out[r * L.n + j] = f(f(acc[j]) * f(scale * L.scale[j]));
   }
+}
+
+/** The matrix `name` of a model pack's part: ".w", ".scale", ".sums" (scripts/model_pack_quantizers.py). */
+export function packedLinear(t: ArenaTensors, name: string, int4: boolean): Linear {
+  const [k, n] = t.shape(`${name}.w`);
+  return { k, n, w: t.int8(`${name}.w`), int4, scale: t.float(`${name}.scale`), sums: t.int32(`${name}.sums`) };
 }
 
 export const floats = (t: OnnxTensor): Float32Array => new Float32Array(t.bytes.slice().buffer);

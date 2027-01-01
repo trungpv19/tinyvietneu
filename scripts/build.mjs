@@ -1,7 +1,6 @@
-// Builds dist/: index.js (the page side), worker.js (the model), and prefill-worker.js,
-// codec-worker.js and helper.js (the backbone's prefill, the audio codec and the prefill's
-// helper threads, started by worker.js and prefill-worker.js), as ES
-// modules that a bundler (Vite, webpack…) or the browser itself can load, with no
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
+// Builds dist/: index.js (the page side), worker.js (the model), and
+// codec-worker.js (the audio codec, started by worker.js), as ES modules that a bundler (Vite, webpack…) or the browser itself can load, with no
 // dependencies. Plus sea-g2p's WebAssembly next to the worker. (`npm run build` then emits the types.)
 import { copyFileSync, rmSync } from 'node:fs';
 import { rolldown } from 'rolldown';
@@ -16,9 +15,7 @@ const bundle = await rolldown({
   input: {
     index: at('src/index.ts'),
     worker: at('src/worker.ts'),
-    'prefill-worker': at('src/prefill-worker.ts'),
     'codec-worker': at('src/codec-worker.ts'),
-    helper: at('src/helper.ts'),
   },
   plugins: [
     {
@@ -26,13 +23,18 @@ const bundle = await rolldown({
       // modules that start them are entries, at the root of dist/ like the workers.
       name: 'worker-url',
       transform(code, id) {
-        const starts = { '/src/tts.ts': ['worker'], '/src/worker.ts': ['prefill-worker', 'codec-worker', 'helper'], '/src/prefill-worker.ts': ['helper'] };
+        const starts = { '/src/tts.ts': ['worker'], '/src/worker.ts': ['codec-worker'] };
         const file = Object.keys(starts).find((f) => id.endsWith(f));
         if (!file) return null;
         for (const name of starts[file]) {
           const from = `new URL('./${name}.ts', import.meta.url)`;
           if (!code.includes(from)) throw new Error(`build: ${from} not found in ${file}`);
           code = code.replace(from, `new URL('./${name}.js', import.meta.url)`);
+        }
+        // The text engine's wasm: next to worker.js.
+        if (file === '/src/worker.ts') {
+          if (!code.includes("'./g2p/sea_g2p_bg.wasm'")) throw new Error('build: sea_g2p_bg.wasm not found in worker.ts');
+          code = code.replace("'./g2p/sea_g2p_bg.wasm'", "'./sea_g2p_bg.wasm'");
         }
         return code;
       },
@@ -42,6 +44,6 @@ const bundle = await rolldown({
 await bundle.write({ dir: at('dist'), format: 'esm', entryFileNames: '[name].js', chunkFileNames: 'chunks/[name]-[hash].js' });
 await bundle.close();
 
-// sea_g2p.js (inside worker.js now) loads it from new URL('sea_g2p_bg.wasm', import.meta.url).
+// worker.js loads it from new URL('./sea_g2p_bg.wasm', import.meta.url).
 copyFileSync(at('src/g2p/sea_g2p_bg.wasm'), at('dist/sea_g2p_bg.wasm'));
 console.log('built dist/');

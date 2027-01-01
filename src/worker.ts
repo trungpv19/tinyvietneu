@@ -1,11 +1,12 @@
 /// <reference lib="webworker" />
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // VieNeu-TTS v3 Turbo in a worker: what its server does for one request, with the text
 // pipeline in TypeScript plus sea-g2p compiled to WebAssembly. For one sentence:
 // text → chunks (text.ts) → phonemes → token ids → prompt embeddings (model.ts) → backbone
-// prefill (backbone.ts, in a worker of its own if memory allows: prefill.ts), then frame by
+// prefill (backbone.ts, prefill.ts), then frame by
 // frame on this thread: the acoustic decoder picks 16 codes (acoustic.ts), the backbone steps
 // once (backbone.ts); meanwhile the MOSS codec turns groups of frames into 48 kHz audio in a
-// worker of its own (codec.ts, moss.ts), and the prefill reads the next chunk's prompt.
+// worker of its own (codec.ts, moss.ts).
 // Chunks are joined with the server's pauses.
 //
 // Ported from VieNeu-TTS a379529 (onnx_runtime_lite.OnnxV3LiteEngine.infer_stream and
@@ -15,17 +16,18 @@ import initG2p, { SeaG2p, puncNorm } from './g2p/sea_g2p.js';
 import config from './assets/config.json';
 import tokenizerJson from './assets/tokenizer.json';
 import voicesJson from './assets/voices.json';
-import { MODEL_FILES, type ModelFile, type ModelFileName } from './files';
+import manifest from './assets/model-pack.json';
+import { ArenaTensors, ModelPack, arenaBytes, openShard, release, type PackManifest, type PackSource } from './model-pack';
 import type { Request, Response, SpeechStats, WorkerConfig } from './protocol';
 import { ChunkJoiner, GAP_SILENCE, maxExpectedFrames, normalizeToChunks, phonemize, syllableCount, type G2p } from './text';
 import { PhonemeTokenizer } from './tokenizer';
-import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, readNpz, sample, speakerAnchor, type Heads, type VoicePreset } from './model';
+import { Embedder, RepetitionWindow, SAMPLING, headsFromPack, sample, speakerAnchor, type VoicePreset } from './model';
 import { AcousticDecoder } from './acoustic';
-import { CodecWorker, LocalCodec, type Codec, type CodecSpec, type Decoded } from './codec';
-import { MossDecoder } from './moss';
+import { CodecWorker, type Codec, type Decoded } from './codec';
+import { collectGarbageNowAndThen } from './garbage';
 import { BackboneDecoder, type BackboneShape } from './backbone';
-import { LocalPrefill, PrefillWorker, prefillThreads, type Prefill, type Prefilled } from './prefill';
-import { SimdArena, defaultInt8Kernel, useInt8Kernel, useRelaxedSimd } from './simd';
+import { Prefill, type Prefilled } from './prefill';
+import { SimdArena, defaultInt8Kernel, int4Kernel, useInt8Kernel, useRelaxedSimd } from './simd';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -45,37 +47,22 @@ const MAX_FRAMES = 300;
 const CODEC_GROUP = 10;
 /** A chunk's first group: smaller, for its first audio sooner (the codec's per-frame cost is the same). */
 const FIRST_GROUP = 4;
+/** Frames after which decoded audio waiting to go on to the page is looked for: at each one of the first, then every few (~15 ms each). */
+const FIRST_FRAMES = 10;
+const YIELD_EVERY = 4;
 
 const presets = voicesJson.presets as Record<string, VoicePreset>;
 const tokenizer = new PhonemeTokenizer(tokenizerJson);
 
-let settings: WorkerConfig = { cacheName: null };
+/** Where the model pack is. */
+let source: PackSource;
 
 function configure(c: WorkerConfig): void {
-  settings = c;
+  source = c.model;
   // The fastest int8 kernel of this browser and CPU, unless the page asks for another (to compare).
   if (c.int8Kernel) useInt8Kernel(c.int8Kernel);
   else useRelaxedSimd(c.relaxedSimd !== false);
 }
-
-/**
- * Whether the prefill gets a worker of its own, reading the next chunk while this one is
- * generated: a second copy of the backbone (~130 MB). Not where the browser says the device
- * has under 4 GB (Chrome tells; Safari and Firefox do not).
- */
-function prefillInWorker(): boolean {
-  if (settings.prefillWorker !== undefined) return settings.prefillWorker;
-  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
-  return memory === undefined || memory >= 4;
-}
-
-/**
- * Threads for the prefill's matrix products, if the page is cross-origin isolated (else one):
- * up to 4, leaving one core for the generation (and the codec's).
- */
-const threadsForPrefill = () =>
-  (globalThis as { crossOriginIsolated?: boolean }).crossOriginIsolated ? Math.max(1, settings.threads ?? Math.min(4, (navigator.hardwareConcurrency || 2) - 1)) : 1;
-const spawnHelper = () => new Worker(new URL('./helper.ts', import.meta.url), { type: 'module' });
 
 const BACKBONE: BackboneShape = {
   layers: config.num_hidden_layers,
@@ -83,165 +70,91 @@ const BACKBONE: BackboneShape = {
   kvHeads: config.num_key_value_heads,
   headDim: config.head_dim,
   maxPositions: config.max_position_embeddings,
+  prefillRows: 64,
 };
 
-/** A model file, at the URL the page chose for it if any. */
-const fileFor = (name: ModelFileName): ModelFile => ({ ...MODEL_FILES[name], url: settings.files?.[name] ?? MODEL_FILES[name].url });
-
-// ── Downloads (kept in the Cache API) ─────────────────────────────────────────────────
-
 class Cancelled extends Error {}
-
-/** Progress over every file, posted at most a few times a second. */
-class Progress {
-  private loaded = 0;
-  private last = 0;
-  private readonly total = Object.values(MODEL_FILES).reduce((n, f) => n + f.size, 0);
-
-  add(bytes: number): void {
-    this.loaded += bytes;
-    const now = performance.now();
-    if (now - this.last < 200 && this.loaded < this.total) return;
-    this.last = now;
-    post({ type: 'progress', loaded: Math.min(this.loaded, this.total), total: this.total });
-  }
-}
-
-async function openCache(): Promise<Cache | null> {
-  if (!settings.cacheName) return null;
-  try {
-    return await caches.open(settings.cacheName);
-  } catch {
-    return null; // no Cache API here (or storage blocked): download every time
-  }
-}
-
-async function download(file: ModelFile, cache: Cache | null, progress: Progress): Promise<ArrayBuffer> {
-  const hit = await cache?.match(file.url).catch(() => undefined);
-  if (hit) {
-    const buf = await hit.arrayBuffer();
-    if (buf.byteLength === file.size) {
-      progress.add(file.size);
-      return buf;
-    }
-  }
-  const res = await fetch(file.url);
-  if (!res.ok || !res.body) throw new Error(`HTTP ${res.status} khi tải ${file.url.split('/').pop()}`);
-  // The cache writes its copy as the bytes come in, rather than from a second copy in memory
-  // (a broken download fails the write; a wrong size is caught on the next load).
-  void cache?.put(file.url, res.clone()).catch(() => undefined);
-  let out = new Uint8Array(file.size);
-  let at = 0;
-  const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (at + value.length > out.length) {
-      const grown = new Uint8Array(Math.max(out.length * 2, at + value.length));
-      grown.set(out.subarray(0, at));
-      out = grown;
-    }
-    out.set(value, at);
-    at += value.length;
-    progress.add(value.length);
-  }
-  const buf = at === out.length ? out.buffer : out.buffer.slice(0, at);
-  if (at !== file.size) throw new Error(`Tải ${file.url.split('/').pop()} không trọn vẹn (${at}/${file.size} byte)`);
-  return buf;
-}
 
 // ── The model ─────────────────────────────────────────────────────────────────────────
 
 interface Model {
   g2p: G2p;
-  heads: Heads;
-  /** Where the heads are, and their matvec. */
+  heads: Awaited<ReturnType<typeof loadHeads>>['heads'];
+  /** Where the heads are, and their products; with it, a hidden state and the logits it gives. */
   arena: SimdArena;
-  /** The backbone's prefill (the prompt at once), in a worker of its own or here (prefill.ts). */
+  hidden: Float32Array;
+  logits: Float32Array;
+  /** The backbone's prefill: the prompt at once (prefill.ts). */
   prefill: Prefill;
   /** Its steps, run here (backbone.ts). */
   backbone: BackboneDecoder;
   /** Run here, not in ONNX Runtime (acoustic.ts). */
   acoustic: AcousticDecoder;
-  /** In a worker of its own if it can (codec.ts). */
+  /** In a worker of its own (codec.ts). */
   codec: Codec;
 }
 
 let model: Promise<Model> | null = null;
 
-/**
- * The heads, copied into WebAssembly memory for SIMD matvec (the npz buffer can go): the
- * audio table as int8 (12.6 MB rather than 50; model.ts EmbeddingRows), the rest as is.
- */
-function loadHeads(npz: ArrayBuffer): { heads: Heads; arena: SimdArena } {
-  const arrays = readNpz(npz);
-  // + 16 bytes each: arrays start on 16 bytes; the audio table's rows have a scale and a sum each
-  const bytes = [...arrays].reduce((n, [name, a]) => n + (name === 'audio_emb' ? a.data.length + (a.data.length / config.hidden_size) * 8 + 48 : a.data.length * 4 + 16), 0);
-  const arena = new SimdArena(bytes, { h: config.hidden_size, maxRows: Math.max(config.audio_vocab_size, config.text_vocab_size) });
-  return { heads: headsFromNpz(arrays, (n) => arena.alloc(n), (n) => arena.allocInt8(n), (n) => arena.allocInt32(n)), arena };
+/** A part of the pack, for a decoder's fromPack. */
+const partOf = (pack: ModelPack, part: string) => [pack.tensors(part), (place: ArenaTensors['place']) => pack.read(part, place)] as const;
+
+/** The heads, with room for the vectors they are multiplied by. */
+async function loadHeads(pack: ModelPack) {
+  const [tensors, read] = partOf(pack, 'heads');
+  const [H, VA] = [config.hidden_size, config.audio_vocab_size];
+  const arena = new SimdArena(arenaBytes(tensors) + (H + VA) * 4 + 32, { h: H, maxRows: config.text_vocab_size, maxK: H, maxN: 16, int4: true, kernel: int4Kernel() });
+  const t = new ArenaTensors(arena);
+  await read(t.place);
+  return { heads: headsFromPack(t, VA), arena, hidden: arena.alloc(H), logits: arena.alloc(VA) };
+}
+
+/** Kept when the model is loaded again: nothing of it depends on the rest. */
+let g2p: G2p | null = null;
+
+async function loadG2p(pack: ModelPack): Promise<G2p> {
+  // sea_g2p_bg.wasm next to sea_g2p.js (in dist: next to worker.js). Read whole, then compiled: compiled as it comes in,
+  // it leaves 6 MB more until the next garbage collection.
+  const wasm = await (await fetch(new URL('./g2p/sea_g2p_bg.wasm', import.meta.url))).arrayBuffer();
+  await initG2p({ module_or_path: await WebAssembly.compile(wasm) });
+  release(wasm);
+  let words = new Uint8Array(0);
+  await pack.read('dictionary', (t) => (words = new Uint8Array(t.length)));
+  const dictionary = new SeaG2p(words);
+  release(words.buffer);
+  return {
+    normalize: (text, punc) => dictionary.normalize(text, punc),
+    run: (text, punc) => dictionary.run(text, punc),
+    puncNorm: (text) => puncNorm(text),
+  };
 }
 
 function loadModel(): Promise<Model> {
   model ??= (async () => {
-    const cache = await openCache();
-    const progress = new Progress();
-    const get = (name: ModelFileName) => download(fileFor(name), cache, progress);
-
-    await initG2p(); // sea_g2p_bg.wasm next to sea_g2p.js (in dist: next to worker.js)
-    const sea = new SeaG2p(new Uint8Array(await get('dictionary')));
-    const g2p: G2p = {
-      normalize: (text, punc) => sea.normalize(text, punc),
-      run: (text, punc) => sea.run(text, punc),
-      puncNorm: (text) => puncNorm(text),
-    };
-    const { heads, arena } = loadHeads(await get('heads'));
-
-    // The backbone's steps run here, with their own copy of its weights (packed for the
-    // kernels); then the files go to the prefill's worker, if it has one, for its copy.
-    const prefillGraph = await get('prefill');
-    const weights = await get('backbone');
-    const inWorker = typeof Worker !== 'undefined' && prefillInWorker();
-    const threads = typeof Worker !== 'undefined' ? threadsForPrefill() : 1;
-    // Here, the prefill's helpers share the weights: a shared memory.
-    const local = { ...BACKBONE, shared: threads > 1 };
-    let backbone = BackboneDecoder.load(new Uint8Array(prefillGraph), new Uint8Array(weights), inWorker ? { ...BACKBONE, prefillRows: 0 } : local);
-    const acoustic = AcousticDecoder.load(new Uint8Array(await get('acoustic')), config.local_num_attention_heads);
-    const spec = (JSON.parse(new TextDecoder().decode(await get('codecMeta'))) as { streaming_decode: CodecSpec }).streaming_decode;
-    const died = () => (model = null); // a worker died: start again for the next sentence
-    const inPlace = (what: string, err: unknown) =>
-      console.warn(`vieneu-tts-web: the ${what} runs in the model's worker (${err instanceof Error ? err.message : String(err)})`);
-    // The generation keeps this thread; the prefill and the codec have one each, started at once.
-    // If they cannot, here (their files went to the worker: read again, from the cache).
-    const startPrefill = async (): Promise<Prefill> => {
-      if (inWorker)
-        try {
-          const worker = new Worker(new URL('./prefill-worker.ts', import.meta.url), { type: 'module' });
-          return await PrefillWorker.start(worker, { graph: prefillGraph, data: weights, shape: BACKBONE, threads, kernel: defaultInt8Kernel() }, died);
-        } catch (err) {
-          inPlace('prefill', err);
-          // This copy has no room for the prefill's arrays: load it again with them.
-          backbone = BackboneDecoder.load(new Uint8Array(await get('prefill')), new Uint8Array(await get('backbone')), local);
-        }
-      return new LocalPrefill(backbone, yieldToEvents, await prefillThreads(backbone, threads, spawnHelper));
-    };
-    const startCodec = async (): Promise<Codec> => {
-      if (typeof Worker !== 'undefined')
-        try {
-          const worker = new Worker(new URL('./codec-worker.ts', import.meta.url), { type: 'module' });
-          return await CodecWorker.start(worker, { model: await get('codec'), data: await get('codecData'), spec, maxFrames: CODEC_GROUP, kernel: defaultInt8Kernel() }, died);
-        } catch (err) {
-          inPlace('codec', err);
-        }
-      return new LocalCodec(MossDecoder.load(new Uint8Array(await get('codec')), new Uint8Array(await get('codecData')), spec, CODEC_GROUP));
-    };
-    const [prefill, codec] = await Promise.allSettled([startPrefill(), startCodec()]);
-    if (prefill.status === 'rejected' || codec.status === 'rejected') {
-      // The one that started would hold its memory through the next try: stop it.
-      for (const r of [prefill, codec]) if (r.status === 'fulfilled') r.value.dispose();
-      throw prefill.status === 'rejected' ? prefill.reason : (codec as PromiseRejectedResult).reason;
+    const { tensors, codec: stages } = manifest as PackManifest;
+    const pack = new ModelPack(tensors, (index) => openShard(source, index));
+    let starting: Promise<Codec> | null = null;
+    try {
+      const died = () => (model = null); // the worker died: start again for the next sentence
+      starting = CodecWorker.start(
+        new Worker(new URL('./codec-worker.ts', import.meta.url), { type: 'module' }),
+        { tensors: pack.tensors('codec'), source, stages, maxFrames: CODEC_GROUP, kernel: defaultInt8Kernel() },
+        died,
+      );
+      starting.catch(() => undefined); // seen below
+      voiceCache.clear(); // their embeddings are views of the heads of the model before, if there was one
+      g2p ??= await loadG2p(pack);
+      const heads = await loadHeads(pack);
+      const acoustic = await AcousticDecoder.fromPack(...partOf(pack, 'acoustic'), config.local_num_attention_heads);
+      const backbone = await BackboneDecoder.fromPack(...partOf(pack, 'backbone'), BACKBONE);
+      const codec = await starting;
+      return { g2p, ...heads, prefill: new Prefill(backbone, yieldToEvents), backbone, acoustic, codec };
+    } catch (err) {
+      void starting?.then((codec) => codec.dispose(), () => undefined);
+      throw err;
+    } finally {
+      pack.close();
     }
-    post({ type: 'ready' });
-    return { g2p, heads, arena, prefill: prefill.value, backbone, acoustic, codec: codec.value };
   })().catch((err: unknown) => {
     model = null; // tried again next time (e.g. back online)
     const message = err instanceof Error ? err.message : String(err);
@@ -431,14 +344,12 @@ async function generate(
     throw err;
   });
   check();
-  // Read in the prefill's worker: its cache comes over (else it is in place already).
-  if (pre.keys && pre.values) m.backbone.start(pre.keys, pre.values, pre.length);
   const h = pre.hidden;
   laps.stats.prefillWorkMs += pre.ms;
   laps.lap('prefillMs');
 
   const hist = Array.from({ length: NVQ }, () => new RepetitionWindow(SAMPLING.repetitionWindow));
-  const logits = new Float32Array(VA);
+  const { hidden, logits } = m;
   const textLogits = new Float32Array(config.text_vocab_size);
   const sgs = config.speech_generation_start_token_id;
   const startEmb = m.heads.textEmb.subarray(sgs * H, (sgs + 1) * H);
@@ -447,8 +358,8 @@ async function generate(
   const hid = new Float32Array(2 * H);
   const slot = new Float32Array(H);
   const code = new Float32Array(H);
-  // Groups of frames go to the codec. In its own worker it decodes while the next frames are
-  // generated, and the audio comes back in order; in this one, it decodes in between.
+  // Groups of frames go to the codec, which decodes in its own worker while the next frames are
+  // generated; the audio comes back in order.
   const stream = ++codecStreams;
   let pending: number[][] = [];
   let groups = 0;
@@ -459,10 +370,6 @@ async function generate(
     });
     pending = [];
     groups++;
-    if (!m.codec.parallel) {
-      await queue.done();
-      laps.skip();
-    }
   };
 
   for (let f = 0; f < maxFrames; f++) {
@@ -470,7 +377,8 @@ async function generate(
     // In step with the playback: not further ahead of it than asked.
     if (pace && (await pace.wait(check))) laps.skip();
     // Audio decoded meanwhile goes on to the page now, not at the end of the chunk.
-    if (queue.outstanding) await yieldToEvents();
+    // Not at every frame: each time leaves an event that Chrome keeps until a garbage collection (12 MB in 12 minutes).
+    if (queue.outstanding && (f <= FIRST_FRAMES || f % YIELD_EVERY === 0)) await yieldToEvents();
     // One frame: the acoustic decoder reads the backbone's state plus <speech start>, then
     // feeds back each code it picks; 16 codes, one per codebook.
     tok.set(h, 0);
@@ -480,7 +388,8 @@ async function generate(
     laps.lap('acousticMs');
     const slot0 = hid.slice(0, H);
     const codes: number[] = new Array(NVQ);
-    m.arena.matvec8(m.heads.audioEmb, 0, VA, H, hid, H, logits);
+    hidden.set(hid.subarray(H));
+    m.heads.audioEmb.logits(0, hidden, logits);
     codes[0] = sample(logits, hist[0], SAMPLING);
     hist[0].add(codes[0]);
     laps.lap('logitsMs');
@@ -489,7 +398,8 @@ async function generate(
       m.heads.audioEmb.get(e, code);
       m.acoustic.run(code, 1, hid);
       laps.lap('acousticMs');
-      m.arena.matvec8(m.heads.audioEmb, ch * VA, VA, H, hid, 0, logits);
+      hidden.set(hid.subarray(0, H));
+      m.heads.audioEmb.logits(ch, hidden, logits);
       codes[ch] = sample(logits, hist[ch], SAMPLING);
       hist[ch].add(codes[ch]);
       laps.lap('logitsMs');
@@ -555,9 +465,10 @@ async function speak(
     const part = parts[at++];
     if (!part) return null;
     const prompt = voice.embedder.prompt(part.ids, voice.codes);
-    const prefilled = m.prefill.run(prompt.data, prompt.length);
+    const maxFrames = Math.min(part.maxFrames, BACKBONE.maxPositions - prompt.length); // a very long prompt leaves less room
+    const prefilled = m.prefill.run(prompt.data, prompt.length, maxFrames);
     prefilled.catch(() => undefined); // seen in turn (or not at all, if cancelled before)
-    return { prefilled, pause: part.pause, maxFrames: part.maxFrames };
+    return { prefilled, pause: part.pause, maxFrames };
   };
   const started = performance.now();
   /** When the chunk before was generated, and the time waited for the playback by then (0: no chunk before). */
@@ -577,13 +488,11 @@ async function speak(
     };
     queue.then(() => joiner.startChunk(p.pause));
     if (generatedAt) pace?.add(p.pause);
-    // In its own worker, the prefill reads the next chunk's prompt while this one is generated.
-    if (m.prefill.parallel) next = nextPrompt();
     await generate(m, voice, p, check, laps, queue, onAudio, pace);
     generatedAt = performance.now();
     idleThen = pace?.idleMs ?? 0;
-    // Here, it reads it while the codec finishes this one.
-    if (!m.prefill.parallel) next = nextPrompt();
+    // Read while the codec finishes this chunk.
+    next = nextPrompt();
     queue.then(() => joiner.endChunk());
   }
   await queue.done();
@@ -602,7 +511,7 @@ let currentCancelled = false;
 self.onmessage = (e: MessageEvent<Request>) => {
   const msg = e.data;
   if (msg.type === 'init') return configure(msg.config);
-  if (msg.type === 'load') return void loadModel().catch(() => undefined); // reported as load-error
+  if (msg.type === 'load') return void loadModel().then(() => post({ type: 'ready' }), () => undefined); // reported as load-error
   if (msg.type === 'cancel') {
     const i = queue.findIndex((r) => r.id === msg.id);
     if (i >= 0) queue.splice(i, 1);
@@ -631,7 +540,6 @@ async function drain(): Promise<void> {
       const laps = new Laps();
       const pace = req.lead !== undefined && req.lead >= 0 ? new Pace(req.lead) : null;
       try {
-        // Pieces are copied, not transferred: the joiner still reads them.
         await speak(
           m,
           req.text,
@@ -641,7 +549,7 @@ async function drain(): Promise<void> {
           (audio) => {
             laps.audio();
             pace?.heard();
-            post({ type: 'audio', id: req.id, audio });
+            post({ type: 'audio', id: req.id, audio }, [audio.buffer]);
           },
           (seconds, maxSeconds) => post({ type: 'estimate', id: req.id, seconds, maxSeconds, lead: pace?.lead }),
           pace,
@@ -652,6 +560,7 @@ async function drain(): Promise<void> {
       }
       laps.stats.idleMs = pace?.idleMs ?? 0;
       post({ type: 'done', id: req.id, sampleRate: SAMPLE_RATE, stats: laps.done() });
+      collectGarbageNowAndThen();
     } catch (err) {
       if (!(err instanceof Cancelled)) post({ type: 'error', id: req.id, message: err instanceof Error ? err.message : String(err) });
     }

@@ -1,3 +1,4 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // The acoustic decoder (vieneu_acoustic_cached.onnx) run here rather than in ONNX Runtime.
 // It is one transformer layer, run 16 times a frame on one token (two for the first), and
 // ONNX Runtime spends as much on each run's overhead and its int8 kernels as on the work;
@@ -10,9 +11,10 @@
 //   h = RMSNorm(x); x += int8(silu(int8(h) · Wgate) · (int8(h) · Wup)) · Wdown
 //   out = RMSNorm(x)
 
-import { f, floats, int8Linear, int8s, packLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
+import { f, floats, int8Linear, int8s, packLinear, packedLinear, rmsNorm, type Int8Weights, type Linear } from './layers';
+import { ArenaTensors, arenaBytes, type PackTensor } from './model-pack';
 import { readNodes, readTensors } from './onnx';
-import { SimdArena, int8KernelFor } from './simd';
+import { SimdArena, int4Kernel, int8KernelFor, type Int8Kernel } from './simd';
 
 export { quantize } from './layers';
 
@@ -60,6 +62,35 @@ export class AcousticDecoder {
     this.scores = new Float32Array(this.slots);
   }
 
+  /** An arena for `weightBytes` of weights and the scratch. */
+  private static arena(weightBytes: number, H: number, ff: number, kernel: Int8Kernel, int4 = false): SimdArena {
+    const scratch = 12 * H + 6 * ff;
+    return new SimdArena(weightBytes + scratch * 4 + 16 * 16, { maxK: Math.max(H, ff), maxN: Math.max(3 * H, 2 * ff), kernel, int4 });
+  }
+
+  /**
+   * The decoder of the model pack's weights: `read` puts its `tensors` where it is given
+   * (ModelPack.read). In int4, where the graph has int8: half the memory.
+   */
+  static async fromPack(tensors: PackTensor[], read: (place: ArenaTensors['place']) => Promise<void>, heads: number): Promise<AcousticDecoder> {
+    const down = tensors.find((t) => t.name === 'down.w');
+    if (!down) throw new Error('acoustic: not in the pack');
+    const arena = AcousticDecoder.arena(arenaBytes(tensors), down.shape[1], down.shape[0], int4Kernel(), true);
+    const t = new ArenaTensors(arena);
+    await read(t.place);
+    const norm = (name: string) => t.float(`c.${name}.weight`);
+    return new AcousticDecoder(
+      arena,
+      t.float('positions'),
+      { n1: norm('layers.0.norm1'), q: norm('layers.0.attn.q_norm'), k: norm('layers.0.attn.k_norm'), n2: norm('layers.0.norm2'), final: norm('final_norm') },
+      packedLinear(t, 'qkv', true),
+      packedLinear(t, 'o', true),
+      packedLinear(t, 'gu', true),
+      packedLinear(t, 'down', true),
+      heads,
+    );
+  }
+
   /** The decoder of vieneu_acoustic_cached.onnx (its bytes). */
   static load(model: Uint8Array, heads: number): AcousticDecoder {
     const tensors = readTensors(model);
@@ -90,12 +121,8 @@ export class AcousticDecoder {
 
     const ff = gate.n;
     const scales = 2 * (qkv.n + o.n + 2 * ff + down.n); // and the column sums (the byte kernels)
-    const scratch = 2 * H + 2 * H + 6 * H + 2 * H + 4 * ff + 2 * ff;
-    const arena = new SimdArena(qkv.k * qkv.n + o.k * o.n + gate.k * 2 * ff + down.k * down.n + (scales + scratch) * 4 + 16 * 16, {
-      maxK: Math.max(H, ff),
-      maxN: Math.max(qkv.n, 2 * ff),
-      kernel: int8KernelFor([qkv, o, gate, up, down].map((m) => m.w)),
-    });
+    const weightBytes = qkv.k * qkv.n + o.k * o.n + gate.k * 2 * ff + down.k * down.n + scales * 4;
+    const arena = AcousticDecoder.arena(weightBytes, H, ff, int8KernelFor([qkv, o, gate, up, down].map((m) => m.w)));
     return new AcousticDecoder(
       arena,
       floats(get(posName)),

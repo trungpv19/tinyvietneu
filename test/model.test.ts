@@ -1,9 +1,10 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 import { describe, expect, it } from 'vitest';
 import fixture from './fixtures/model.json';
 import config from '../src/assets/config.json';
 import voices from '../src/assets/voices.json';
 import tokenizerJson from '../src/assets/tokenizer.json';
-import { Embedder, RepetitionWindow, SAMPLING, headsFromNpz, matvec, readNpz, sample, speakerAnchor, type VoicePreset } from '../src/model';
+import { Embedder, RepetitionWindow, SAMPLING, headsFromArrays, matvec, readNpz, sample, speakerAnchor, type VoicePreset } from '../src/model';
 import { PhonemeTokenizer } from '../src/tokenizer';
 import { DEFAULT_VOICE } from '../src/voices';
 import { fs, testData } from './data';
@@ -79,14 +80,14 @@ describe('voices', () => {
 });
 
 // The heads (52 MB, not in the repo): `npm run test-data` downloads them, or point
-// VIENEU_HEADS at a vieneu_v3_heads.npz (same revision as src/files.ts).
+// VIENEU_HEADS at a vieneu_v3_heads.npz (the revision scripts/fetch-test-data.mjs pins).
 const headsPath = testData('VIENEU_HEADS', 'vieneu_v3_heads.npz');
 
 describe.skipIf(!headsPath)('heads and prompt, against the Python', () => {
   if (!headsPath) return; // vitest still runs the body of a skipped describe
   const file = fs.readFileSync(headsPath!);
   const arrays = readNpz(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer);
-  const heads = headsFromNpz(arrays);
+  const heads = headsFromArrays(arrays);
   const tokenizer = new PhonemeTokenizer(tokenizerJson);
   const presets = voices.presets as Record<string, VoicePreset>;
 

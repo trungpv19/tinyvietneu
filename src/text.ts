@@ -1,3 +1,4 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // VieNeu-TTS's text pipeline, ported from vieneu_utils/phonemize_text.py and core_utils.py
 // (VieNeu-TTS a379529): what its server does with the text of one request before the model
 // runs. Raw text → chunks of ≤ 256 normalized characters, each with the pause that follows
@@ -410,32 +411,48 @@ export function maxExpectedFrames(phonemes: string): number {
 
 // ── Joining chunk audio (core_utils.pause_pad_samples) ───────────────────────────────
 
-/** Silent samples at the start and end of `wav` (10 ms mean |x| windows under -45 dB). */
-function edgeSilence(wav: Float32Array, sr: number): [number, number] {
-  const n = wav.length;
-  const win = Math.max(1, Math.floor(0.01 * sr));
-  const nWin = Math.floor(n / win);
-  if (nWin === 0) return [n, 0];
-  const thresh = 10 ** (-45 / 20);
-  let first = -1;
-  let last = -1;
-  for (let w = 0; w < nWin; w++) {
-    let s = 0;
-    for (let i = w * win, e = i + win; i < e; i++) s += Math.abs(wav[i]);
-    if (s / win > thresh) {
-      if (first < 0) first = w;
-      last = w;
-    }
+/** The silence at the start and end of audio that comes in pieces, none of it kept (10 ms mean |x| windows under -45 dB). */
+class EdgeSilence {
+  /** Samples so far. */
+  length = 0;
+  private readonly window: number;
+  private sum = 0;
+  /** The first window with sound, and the one after the last. */
+  private from = -1;
+  private to = 0;
+
+  constructor(sr: number) {
+    this.window = Math.max(1, Math.floor(0.01 * sr));
   }
-  if (first < 0) return [n, 0];
-  return [first * win, n - (last + 1) * win];
+
+  add(audio: Float32Array): this {
+    const threshold = 10 ** (-45 / 20);
+    for (let i = 0; i < audio.length; i++) {
+      this.sum += Math.abs(audio[i]);
+      if (++this.length % this.window) continue;
+      if (this.sum / this.window > threshold) {
+        this.to = this.length / this.window;
+        if (this.from < 0) this.from = this.to - 1;
+      }
+      this.sum = 0;
+    }
+    return this;
+  }
+
+  /** All of it, if no window has sound. */
+  get lead(): number {
+    return this.from < 0 ? this.length : this.from * this.window;
+  }
+
+  get tail(): number {
+    return this.from < 0 ? this.length : this.length - this.to * this.window;
+  }
 }
 
 /** Zeros to put between two chunks so the audible pause reaches `pauseS` (0 if their own silence is enough). */
 export function pausePadSamples(prev: Float32Array, next: Float32Array, sr: number, pauseS: number): number {
-  let [leadPrev, tail] = edgeSilence(prev, sr);
-  if (leadPrev === prev.length) tail = prev.length;
-  const [lead] = edgeSilence(next, sr);
+  const { tail } = new EdgeSilence(sr).add(prev);
+  const { lead } = new EdgeSilence(sr).add(next);
   return Math.max(0, Math.floor(pauseS * sr) - tail - lead);
 }
 
@@ -448,14 +465,17 @@ export class ChunkJoiner {
   private prevTail: number | null = null;
   private pause = 0;
   private held: Float32Array[] = [];
-  private chunk: Float32Array[] = [];
+  private edges: EdgeSilence;
   private started = false;
   private sent = 0;
 
   constructor(
     private readonly sr: number,
+    /** The piece is the receiver's: not read again here. */
     private readonly emit: (audio: Float32Array) => void,
-  ) {}
+  ) {
+    this.edges = new EdgeSilence(sr);
+  }
 
   /** Samples sent so far. */
   get length(): number {
@@ -466,13 +486,13 @@ export class ChunkJoiner {
   startChunk(pauseS: number): void {
     this.pause = pauseS;
     this.held = [];
-    this.chunk = [];
+    this.edges = new EdgeSilence(this.sr);
     this.started = false;
   }
 
   push(piece: Float32Array): void {
     if (!piece.length) return;
-    this.chunk.push(piece);
+    this.edges.add(piece);
     if (this.started) this.send(piece);
     else {
       this.held.push(piece);
@@ -482,24 +502,19 @@ export class ChunkJoiner {
 
   endChunk(): void {
     this.tryStart(true);
-    if (!this.chunk.length) return; // no audio: as if the chunk were not there
-    const wav = joinAudio(this.chunk);
-    const [lead, tail] = edgeSilence(wav, this.sr);
-    this.prevTail = lead === wav.length ? wav.length : tail;
-    this.chunk = [];
+    if (this.edges.length) this.prevTail = this.edges.tail; // no audio: as if the chunk were not there
   }
 
   private tryStart(final: boolean): void {
     if (this.started || !this.held.length) return;
-    const head = joinAudio(this.held);
     // A complete window with sound fixes the leading silence; else wait for more audio.
-    const [lead] = edgeSilence(head, this.sr);
-    if (lead === head.length && !final) return;
+    const { lead, length } = this.edges;
+    if (lead === length && !final) return;
     if (this.prevTail !== null) {
       const pad = Math.max(0, Math.floor(this.pause * this.sr) - this.prevTail - lead);
       if (pad > 0) this.send(new Float32Array(pad));
     }
-    this.send(head);
+    this.send(this.held.length === 1 ? this.held[0] : joinAudio(this.held));
     this.held = [];
     this.started = true;
   }

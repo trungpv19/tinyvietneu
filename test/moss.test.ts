@@ -1,3 +1,4 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 import { describe, expect, it } from 'vitest';
 import * as ort from 'onnxruntime-web/wasm';
 import voices from '../src/assets/voices.json';
@@ -72,6 +73,7 @@ describe.skipIf(!modelPath || !dataPath || !metaPath)('MossDecoder, against ONNX
       let signal = 0;
       let noise = 0;
       let worst = 0;
+      let first = 0;
       for (let at = 0; at < codes.length; at += 10) {
         const group = Int32Array.from(codes.slice(at, at + 10).flat());
         let t = performance.now();
@@ -86,10 +88,14 @@ describe.skipIf(!modelPath || !dataPath || !metaPath)('MossDecoder, against ONNX
           noise += (r - got[i]) ** 2;
           worst = Math.max(worst, Math.abs(r - got[i]));
         });
+        if (!at) first = 10 * Math.log10(signal / noise);
       }
       const snr = 10 * Math.log10(signal / noise);
-      console.log(`${name}: ${codes.length} frames, SNR vs ORT ${snr.toFixed(1)} dB, max |diff| ${worst.toExponential(1)}`);
-      expect(snr).toBeGreaterThan(80);
+      console.log(`${name}: ${codes.length} frames, SNR vs ORT ${snr.toFixed(1)} dB (first group ${first.toFixed(1)}), max |diff| ${worst.toExponential(1)}`);
+      // The first group reads no cache: the arithmetic is the graph's. After it, the caches'
+      // int8 (codec-cache.ts) is heard at -60 dB, far under the int8 weights' own noise.
+      expect(first).toBeGreaterThan(80);
+      expect(snr).toBeGreaterThan(55);
     }
     console.log(`time: ORT ${orTime.toFixed(0)} ms, own ${ownTime.toFixed(0)} ms (1 thread each)`);
   }, 300_000);

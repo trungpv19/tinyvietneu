@@ -1,14 +1,13 @@
-import { DEFAULT_VOICE, StreamPlayer, VieneuTTS, listVoices, supportIssue, toWav } from '../src/index';
-import { isolate } from './isolate';
-
-await isolate();
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
+import { DEFAULT_VOICE, MODEL_SHARDS, StreamPlayer, VieneuTTS, listVoices, supportIssue, toWav } from '../src/index';
+import { joinAudio } from '../src/wav';
+import { MODEL, storeShards } from './shards';
 
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const text = $<HTMLTextAreaElement>('text');
 const voice = $<HTMLSelectElement>('voice');
 const speak = $<HTMLButtonElement>('speak');
 const stop = $<HTMLButtonElement>('stop');
-const progress = $<HTMLProgressElement>('progress');
 const status = $<HTMLParagraphElement>('status');
 const audio = $<HTMLAudioElement>('audio');
 
@@ -18,18 +17,7 @@ else if (issue === 'too-small') status.textContent = 'Máy báo dưới 2 GB b�
 
 for (const v of await listVoices()) voice.add(new Option(`${v.name} — ${v.description}`, v.name, false, v.name === DEFAULT_VOICE));
 
-// ?threads=2: fewer threads can be faster on phones with a few fast cores.
-const threads = Number(new URLSearchParams(location.search).get('threads')) || undefined;
-
-const tts = new VieneuTTS({
-  threads,
-  onProgress: ({ loaded, total }) => {
-    progress.hidden = loaded >= total;
-    progress.max = total;
-    progress.value = loaded;
-    status.textContent = `Đang tải model… ${Math.floor((loaded / total) * 100)}% (${(loaded / 1e6).toFixed(0)}/${(total / 1e6).toFixed(0)} MB)`;
-  },
-});
+const tts = new VieneuTTS({ model: MODEL });
 
 // Plays the speech as it comes; on a device slower than speech, it holds back enough first.
 let reading = '';
@@ -43,11 +31,13 @@ speak.onclick = async () => {
   controller = new AbortController();
   speak.disabled = true;
   stop.disabled = false;
-  status.textContent = 'Đang tạo giọng…';
   const started = performance.now();
   let firstAt = 0;
+  const pieces: Float32Array[] = [];
   try {
-    const { audio: samples, sampleRate, stats } = await tts.synthesize(text.value, {
+    await storeShards((i) => (status.textContent = `Đang tải model… ${i + 1}/${MODEL_SHARDS.length}`));
+    status.textContent = 'Đang tạo giọng…';
+    const { sampleRate, stats } = await tts.synthesize(text.value, {
       voice: voice.value,
       signal: controller.signal,
       // Played as it is generated: no faster than it plays, which spares the battery.
@@ -58,10 +48,12 @@ speak.onclick = async () => {
           firstAt = performance.now();
           status.textContent = reading = `Đang đọc (âm thanh đầu sau ${((firstAt - started) / 1000).toFixed(1)} s)…`;
         }
+        pieces.push(piece);
         player.push(piece, 48000);
       },
     });
     player.end();
+    const samples = joinAudio(pieces);
     const seconds = samples.length / sampleRate;
     // The device's own time: without the waits for the playback.
     const took = (stats.ms - stats.idleMs) / 1000;
@@ -75,7 +67,6 @@ speak.onclick = async () => {
     player.end(); // nothing more is coming: what there is plays out, then the audio output rests
     status.textContent = err instanceof DOMException && err.name === 'AbortError' ? 'Đã dừng.' : `Lỗi: ${String(err)}`;
   } finally {
-    progress.hidden = true;
     speak.disabled = false;
     stop.disabled = true;
   }

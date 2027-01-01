@@ -1,26 +1,13 @@
-// The page side: starts the worker, hands it sentences, and passes on download progress.
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
+// The page side: starts the worker, hands it sentences.
 
-import { CACHE_NAME, type ModelFileName } from './files';
-import { REALTIME_LEAD, type OrtWasmPaths, type Request, type Response, type SpeechStats } from './protocol';
+import type { PackSource } from './model-pack';
+import { REALTIME_LEAD, type Request, type Response, type SpeechStats } from './protocol';
 import type { Int8Kernel } from './simd';
 import { DEFAULT_VOICE } from './voices';
 import { joinAudio } from './wav';
 
 export interface VieneuOptions {
-  /** @deprecated Ignored: ONNX Runtime is no longer used (since 0.4.0). */
-  ortWasmPaths?: OrtWasmPaths;
-  /**
-   * Threads reading the prompts (their int8 matrix products); the frames are generated on one
-   * thread and the audio decoded on another either way. Default: up to 4 on a computer, 2 on
-   * a phone or tablet (an iPhone has two fast cores); 1 when the page is not cross-origin isolated.
-   */
-  threads?: number;
-  /**
-   * Read each chunk's prompt in a worker of its own, during the chunk before (true), or in
-   * the model's worker, between chunks (false: ~130 MB less memory). Default: in a worker of
-   * its own unless the browser says the device has under 4 GB of memory.
-   */
-  prefillWorker?: boolean;
   /**
    * Relaxed SIMD where the browser has it (Chrome): ~1.5× faster. `false` runs the kernels of
    * browsers without it (the same results for the int8 layers), to compare. Default: true.
@@ -32,12 +19,12 @@ export interface VieneuOptions {
    * 'extmul2' with plain SIMD, 'rdot7' or 'rdot8' with relaxed SIMD.
    */
   int8Kernel?: Int8Kernel;
-  /** Other URLs for the model files (copies of the same files, e.g. on your own server). */
-  files?: Partial<Record<ModelFileName, string>>;
-  /** Cache API bucket the downloads are kept in; `null` downloads them every time. */
-  cacheName?: string | null;
-  /** Download progress, in bytes, while the model loads (only the first time it is downloaded). */
-  onProgress?: (progress: { loaded: number; total: number }) => void;
+  /**
+   * Where the page keeps the model pack: a cache of Cache Storage, and the key of each of
+   * MODEL_SHARDS in it, stored uncompressed. The engine itself never uses the network:
+   * downloading the shards and checking them is the page's.
+   */
+  model: PackSource;
 }
 
 export interface SynthesizeOptions {
@@ -47,8 +34,8 @@ export interface SynthesizeOptions {
   signal?: AbortSignal;
   /**
    * Each piece of the speech as soon as it is generated (about 0.8 s at a time, in order),
-   * before the promise resolves: play it while the rest is generated. The pieces, joined,
-   * are the `audio` the promise resolves with.
+   * before the promise resolves: play it while the rest is generated. The pieces are not kept:
+   * the promise then resolves with an empty `audio`.
    */
   onAudio?: (audio: Float32Array) => void;
   /**
@@ -79,7 +66,7 @@ export interface SpeechEstimate {
 }
 
 export interface Speech {
-  /** Mono samples in [-1, 1]. */
+  /** Mono samples in [-1, 1]; empty if `onAudio` was given the pieces. */
   audio: Float32Array;
   /** 48000. */
   sampleRate: number;
@@ -89,12 +76,8 @@ export interface Speech {
 
 const abortError = () => new DOMException('The operation was aborted.', 'AbortError');
 
-/** 2 on a phone or tablet (touch as the main pointer), else left to the worker (up to 4). */
-const defaultThreads = (): number | undefined =>
-  typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches ? 2 : undefined;
-
 /**
- * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (~350–500 MB of memory
+ * VieNeu-TTS in a Web Worker. One instance holds one copy of the model (hundreds of MB of memory
  * once loaded): create it once and keep it.
  */
 export class VieneuTTS {
@@ -113,11 +96,11 @@ export class VieneuTTS {
   private ready: Promise<void> | null = null;
   private settle: { resolve: () => void; reject: (err: Error) => void } | null = null;
 
-  constructor(private readonly options: VieneuOptions = {}) {}
+  constructor(private readonly options: VieneuOptions) {}
 
   /**
-   * Downloads the model (the first time) and starts it; `synthesize` does the same by itself.
-   * Rejects if a download fails; calling again retries.
+   * Starts the model; `synthesize` does the same by itself. Rejects if a shard is not there;
+   * calling again retries.
    */
   load(): Promise<void> {
     if (this.ready) return this.ready;
@@ -138,20 +121,19 @@ export class VieneuTTS {
     }
     void this.load().catch(() => undefined); // its failure is this sentence's error too
     const id = this.nextId++;
+    let onAbort = () => {};
     return new Promise<Speech>((resolve, reject) => {
       this.pending.set(id, { resolve, reject, pieces: [], onAudio, onEstimate });
-      signal?.addEventListener(
-        'abort',
-        () => {
-          if (!this.pending.delete(id)) return;
-          this.post(worker, { type: 'cancel', id });
-          reject(abortError());
-        },
-        { once: true },
-      );
+      onAbort = () => {
+        if (!this.pending.delete(id)) return;
+        this.post(worker, { type: 'cancel', id });
+        reject(abortError());
+      };
+      signal?.addEventListener('abort', onAbort, { once: true });
       const lead = realtime === true ? REALTIME_LEAD : realtime === false || !(realtime >= 0) ? undefined : realtime;
       this.post(worker, { type: 'synth', id, text, voice, lead });
-    });
+      // The signal may outlive many sentences: left on it, the listener would keep this one's audio.
+    }).finally(() => signal?.removeEventListener('abort', onAbort));
   }
 
   /** Stops the worker and frees the model; pending sentences reject. The instance can load again. */
@@ -172,16 +154,14 @@ export class VieneuTTS {
       e.preventDefault();
       this.reset(new Error(e.message || 'VieNeu worker failed'));
     };
-    const { threads = defaultThreads(), prefillWorker, relaxedSimd, int8Kernel, files, cacheName = CACHE_NAME } = this.options;
-    this.post(worker, { type: 'init', config: { threads, prefillWorker, relaxedSimd, int8Kernel, files, cacheName } });
+    const { model, relaxedSimd, int8Kernel } = this.options;
+    this.post(worker, { type: 'init', config: { model, relaxedSimd, int8Kernel } });
     this.worker = worker;
     return worker;
   }
 
   private receive(msg: Response): void {
     switch (msg.type) {
-      case 'progress':
-        return this.options.onProgress?.({ loaded: msg.loaded, total: msg.total });
       case 'ready':
         this.settle?.resolve();
         this.settle = null;
@@ -203,9 +183,9 @@ export class VieneuTTS {
       return;
     }
     if (msg.type === 'audio') {
-      job.pieces.push(msg.audio);
+      if (!job.onAudio) return void job.pieces.push(msg.audio);
       try {
-        job.onAudio?.(msg.audio);
+        job.onAudio(msg.audio);
       } catch (err) {
         reportError(err); // the page's callback failed: the sentence goes on
       }

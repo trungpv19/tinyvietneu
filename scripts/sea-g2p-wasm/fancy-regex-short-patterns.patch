@@ -1,0 +1,189 @@
+--- a/src/compile.rs
++++ b/src/compile.rs
+@@ -568,6 +568,12 @@
+         let start_group = self.start_group.expect("Expected at least one expression");
+         let end_group = self.end_group;
+ 
++        if start_group == end_group {
++            if let Some(simple) = crate::simple::Simple::new(&self.re) {
++                return Ok(Insn::Simple(simple));
++            }
++        }
++
+         let compiled = compile_inner(&self.re, options)?;
+ 
+         Ok(Insn::Delegate {
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -185,6 +185,7 @@
+ mod expand;
+ mod parse;
+ mod replacer;
++mod simple;
+ mod vm;
+ 
+ use crate::analyze::analyze;
+--- a/src/simple.rs
++++ b/src/simple.rs
+@@ -0,0 +1,139 @@
++//! Short patterns matched without a regex engine of their own (added for vieneu's browser build: an engine takes
++//! 4 to 20 KB, and a list of units is hundreds of them).
++
++use alloc::sync::Arc;
++use alloc::vec::Vec;
++use regex_syntax::hir::{Class, Hir, HirKind};
++use std::sync::Mutex;
++
++type Ranges = Arc<[(char, char)]>;
++
++/// One set of characters, `min` to `max` times, as many as there are.
++#[derive(Clone, Debug)]
++struct Step {
++    set: Ranges,
++    min: u32,
++    max: u32,
++}
++
++/// A sequence of characters and classes. Only its last step may vary in length: then taking the most
++/// is what a regex engine finds, with nothing to go back for.
++#[derive(Clone, Debug)]
++pub struct Simple(Vec<Step>);
++
++/// Every set in use, once: `\\w` alone is 6 KB of ranges.
++static SETS: Mutex<Vec<Ranges>> = Mutex::new(Vec::new());
++
++fn shared(ranges: Vec<(char, char)>) -> Ranges {
++    let mut sets = SETS.lock().unwrap();
++    if let Some(found) = sets.iter().find(|set| set[..] == ranges[..]) {
++        return found.clone();
++    }
++    let set: Ranges = ranges.into();
++    sets.push(set.clone());
++    set
++}
++
++impl Simple {
++    pub fn new(pattern: &str) -> Option<Simple> {
++        let hir = regex_syntax::parse(pattern).ok()?;
++        let mut steps = Vec::new();
++        add(&hir, &mut steps)?;
++        let (_, before) = steps.split_last()?;
++        if before.iter().any(|step| step.min != step.max) {
++            return None;
++        }
++        steps.shrink_to_fit();
++        Some(Simple(steps))
++    }
++
++    /// Where the match starting at `ix` ends.
++    pub fn end(&self, s: &str, ix: usize) -> Option<usize> {
++        let mut chars = s[ix..].chars();
++        for step in &self.0 {
++            let mut n = 0;
++            while n < step.max {
++                let before = chars.clone();
++                if !chars.next().map_or(false, |c| contains(&step.set, c)) {
++                    chars = before;
++                    break;
++                }
++                n += 1;
++            }
++            if n < step.min {
++                return None;
++            }
++        }
++        Some(s.len() - chars.as_str().len())
++    }
++}
++
++fn contains(set: &[(char, char)], c: char) -> bool {
++    let after = set.partition_point(|range| range.0 <= c);
++    after > 0 && c <= set[after - 1].1
++}
++
++fn add(hir: &Hir, steps: &mut Vec<Step>) -> Option<()> {
++    match hir.kind() {
++        HirKind::Literal(literal) => {
++            for c in core::str::from_utf8(&literal.0).ok()?.chars() {
++                steps.push(Step { set: shared(Vec::from([(c, c)])), min: 1, max: 1 });
++            }
++        }
++        HirKind::Class(Class::Unicode(class)) => {
++            let ranges = class.iter().map(|range| (range.start(), range.end())).collect();
++            steps.push(Step { set: shared(ranges), min: 1, max: 1 });
++        }
++        HirKind::Repetition(repetition) if repetition.greedy => {
++            let from = steps.len();
++            add(&repetition.sub, steps)?;
++            if steps.len() != from + 1 || steps[from].min != 1 || steps[from].max != 1 {
++                return None;
++            }
++            steps[from].min = repetition.min;
++            steps[from].max = repetition.max.unwrap_or(u32::MAX);
++        }
++        HirKind::Concat(parts) => {
++            for part in parts {
++                add(part, steps)?;
++            }
++        }
++        _ => return None,
++    }
++    Some(())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::Simple;
++    use regex_automata::{meta::Regex, Anchored, Input};
++
++    #[test]
++    fn finds_what_the_engine_finds() {
++        let patterns = [
++            "(?i:km2)", "(?i:gallon)", "(?i:k)", r"\s", r"\s*", r"\d+", r"\w+", r"[^\s]", r"\d{1,2}", r"(?i:s)\d{2}", r"a\d{2,}", "ab*", "a?",
++            r"[a-zà-ỹ]", r"\W", "[^a]", r"(?i:đ)\s?", ".", "(?s:.)", r"x{3}y", r"\S+",
++        ];
++        let texts = [
++            "", "km2", "KM2 ", "\u{212a}m2", "Gallons", "s12", "\u{17f}123", "Đ  x", "a12345", "abbbc", "xxxy", "xxy", "  \t\n", "é1", "٣٤٥", "\n",
++            "ộ\u{301}k", "a", "🙂a", "_9z", "đ\u{a0}",
++        ];
++        for pattern in patterns {
++            let simple = Simple::new(pattern).expect(pattern);
++            let engine = Regex::new(pattern).unwrap();
++            for text in texts {
++                for (ix, _) in text.char_indices().chain([(text.len(), ' ')]) {
++                    let input = Input::new(text).span(ix..text.len()).anchored(Anchored::Yes);
++                    assert_eq!(simple.end(text, ix), engine.search_half(&input).map(|m| m.offset()), "{} on {:?} at {}", pattern, text, ix);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn leaves_the_rest_to_the_engine() {
++        for pattern in ["a+b", r"\bkm", "a|bc", "(a)", "a*?", "(?:ab)+", "", "^a"] {
++            assert!(Simple::new(pattern).is_none(), "{}", pattern);
++        }
++    }
++}
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -178,6 +178,8 @@
+     BeginAtomic,
+     /// End of atomic group
+     EndAtomic,
++    /// A short pattern matched here
++    Simple(crate::simple::Simple),
+     /// Delegate matching to the regex crate
+     Delegate {
+         /// The regex
+@@ -489,6 +491,10 @@
+                     }
+                     ix = ix_end
+                 }
++                Insn::Simple(ref simple) => match simple.end(s, ix) {
++                    Some(end) => ix = end,
++                    None => break 'fail,
++                },
+                 Insn::Assertion(assertion) => {
+                     if !match assertion {
+                         Assertion::StartText => look_matcher.is_start(s.as_bytes(), ix),

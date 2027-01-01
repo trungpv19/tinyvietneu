@@ -1,7 +1,12 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // The parts of VieNeu-TTS v3 Turbo that run outside ONNX Runtime, ported from
 // vieneu/_v3_turbo_engine/onnx_runtime_lite.py (VieNeu-TTS a379529): the tied embedding
 // tables and speaker projection (vieneu_v3_heads.npz), the prompt embeddings, and
 // sampling. The backbone, the acoustic decoder and the codec are ONNX graphs (worker.ts).
+
+import { packedLinear, type Linear } from './layers';
+import type { ArenaTensors } from './model-pack';
+import { int4At, int4Bytes, type SimdArena } from './simd';
 
 /** What the port needs from the model's config.json. */
 export interface ModelConfig {
@@ -162,11 +167,56 @@ export class EmbeddingRows {
   }
 }
 
+/** The rows of the audio table, as the prompt reads them. */
+export interface Embeddings {
+  /** out[off…] += row r */
+  add(r: number, out: Float32Array, off: number): void;
+  /** out[off…] = row r */
+  get(r: number, out: Float32Array, off?: number): void;
+}
+
+/**
+ * The audio table in the model pack's int4 (6.7 MB): a matrix of H inputs and a column a
+ * code, which scores a hidden state against a codebook as the backbone's layers multiply.
+ */
+export class Int4Embeddings implements Embeddings {
+  constructor(
+    private readonly arena: SimdArena,
+    private readonly table: Linear,
+    /** Codes of a codebook. */
+    private readonly codes: number,
+  ) {}
+
+  private readonly books: Linear[] = [];
+
+  add(r: number, out: Float32Array, off: number): void {
+    const { k, w, scale } = this.table;
+    for (let i = 0; i < k; i++) out[off + i] += int4At(w, k, i, r) * scale[r];
+  }
+
+  get(r: number, out: Float32Array, off = 0): void {
+    out.fill(0, off, off + this.table.k);
+    this.add(r, out, off);
+  }
+
+  /** The rows of codebook `ch`. */
+  private book(ch: number): Linear {
+    const { k, w, scale, sums } = this.table;
+    const [from, to] = [ch * this.codes, (ch + 1) * this.codes];
+    return { k, n: this.codes, int4: true, w: w.subarray(int4Bytes(k, from), int4Bytes(k, to)), scale: scale.subarray(from, to), sums: sums!.subarray(from, to) };
+  }
+
+  /** out[c] = `hidden` (in the arena) · the row of code c of codebook `ch`: its logits (`out` in the arena too). */
+  logits(ch: number, hidden: Float32Array, out: Float32Array): void {
+    this.arena.qlinear(hidden, 1, (this.books[ch] ??= this.book(ch)), out);
+  }
+}
+
 export interface Heads {
   /** (text_vocab, H) */
   textEmb: Float32Array;
   /** (n_vq · audio_vocab) rows of H */
-  audioEmb: EmbeddingRows;
+  audioEmb: Embeddings;
   /** Speaker projection: Linear (H × 192) then LayerNorm. */
   xvecW: Float32Array;
   xvecB: Float32Array;
@@ -176,10 +226,10 @@ export interface Heads {
 }
 
 /**
- * The heads, each array copied into one from `alloc` (e.g. a SimdArena's), so the npz
+ * The heads, each array copied into one from `alloc` (e.g. a SimdArena's), so their
  * buffer can be let go; the audio table as int8 if `alloc8` is given (into arrays from it).
  */
-export function headsFromNpz(
+export function headsFromArrays(
   arrays: Map<string, NpyArray>,
   alloc: (length: number) => Float32Array = (n) => new Float32Array(n),
   alloc8?: (length: number) => Int8Array,
@@ -207,6 +257,19 @@ export function headsFromNpz(
 }
 
 // ── Prompt ──────────────────────────────────────────────────────────────────────────
+
+/** The model pack's heads, in `t`'s arena. */
+export function headsFromPack(t: ArenaTensors, codes: number): Omit<Heads, 'audioEmb'> & { audioEmb: Int4Embeddings } {
+  return {
+    textEmb: t.float('text_emb'),
+    audioEmb: new Int4Embeddings(t.arena, packedLinear(t, 'audio_emb', true), codes),
+    xvecW: t.float('xvec_w'),
+    xvecB: t.float('xvec_b'),
+    lnW: t.float('xvec_ln_w'),
+    lnB: t.float('xvec_ln_b'),
+    lnEps: t.float('xvec_ln_eps')[0],
+  };
+}
 
 /** The voice's anchor, added to every input row: LayerNorm(W · speaker_emb + b). */
 export function speakerAnchor(heads: Heads, speakerEmb: ArrayLike<number>): Float32Array {
@@ -319,6 +382,9 @@ export class RepetitionWindow {
   }
 }
 
+/** sample()'s candidates, reused: it runs 200 times a second of speech. */
+let top = { idx: new Int32Array(0), val: new Float64Array(0), prob: new Float64Array(0) };
+
 /**
  * One code from `logits` (modified in place): repetition penalty on the codes in `history`,
  * then temperature, top-k, top-p.
@@ -337,38 +403,34 @@ export function sample(logits: Float32Array, history: RepetitionWindow | null, s
   }
   // The k largest, in descending order (k is small: insertion into a sorted list).
   const k = s.topK > 0 && s.topK < logits.length ? s.topK : logits.length;
-  const idx: number[] = [];
-  const val: number[] = [];
+  if (top.idx.length < k) top = { idx: new Int32Array(k), val: new Float64Array(k), prob: new Float64Array(k) };
+  const { idx, val, prob } = top;
+  let n = 0;
   for (let v = 0; v < logits.length; v++) {
-    const x = logits[v];
-    if (idx.length === k && x <= val[k - 1]) continue;
-    let p = idx.length < k ? idx.length : k - 1;
-    if (idx.length < k) {
-      idx.push(v);
-      val.push(x);
-    }
-    while (p > 0 && val[p - 1] < x) {
+    if (n === k && logits[v] <= val[k - 1]) continue;
+    let p = n < k ? n++ : k - 1;
+    while (p > 0 && val[p - 1] < logits[v]) {
       val[p] = val[p - 1];
       idx[p] = idx[p - 1];
       p--;
     }
-    val[p] = x;
+    val[p] = logits[v];
     idx[p] = v;
   }
   const max = val[0] / s.temperature;
-  const prob = val.map((x) => Math.exp(x / s.temperature - max));
-  const sum = prob.reduce((a, b) => a + b, 0);
+  let sum = 0;
+  for (let i = 0; i < n; i++) sum += prob[i] = Math.exp(val[i] / s.temperature - max);
   // Nucleus: keep a candidate while the mass before it is under top_p.
   let before = 0;
   let kept = 0;
-  for (let i = 0; i < prob.length; i++) {
+  for (let i = 0; i < n; i++) {
     const p = prob[i] / sum;
     prob[i] = s.topP < 1 && before >= s.topP ? 0 : p;
     before += p;
     kept += prob[i];
   }
   let r = random() * kept;
-  for (let i = 0; i < prob.length; i++) {
+  for (let i = 0; i < n; i++) {
     r -= prob[i];
     if (r < 0) return idx[i];
   }

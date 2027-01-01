@@ -1,4 +1,6 @@
-import { describe, expect, it } from 'vitest';
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
+import { beforeAll, describe, expect, it } from 'vitest';
+import manifest from '../src/assets/model-pack.json';
 import fixture from './fixtures/text.json';
 import tokenizerJson from '../src/assets/tokenizer.json';
 import {
@@ -75,22 +77,34 @@ describe('pausePadSamples', () => {
   });
 });
 
-// End to end needs the sea-g2p dictionary (63 MB, not in the repo): `npm run test-data`
-// downloads it, or point SEA_G2P_DICT at a sea_g2p.bin (v0.9.1).
+// End to end, with the model pack's dictionary (models/), and with the one it was made from
+// (63 MB, not in the repo: `npm run test-data`, or SEA_G2P_DICT, a sea_g2p.bin v0.9.1).
+const [tensor] = manifest.tensors.filter((t) => t.part === 'dictionary');
+const shardPath = new URL(`../models/${manifest.shards[tensor.shard].name}`, import.meta.url);
+const packed = async () => {
+  const raw = await new Response(new Blob([fs.readFileSync(shardPath) as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  return new Uint8Array(raw, tensor.offset, tensor.length);
+};
 const dictPath = testData('SEA_G2P_DICT', 'sea_g2p.bin');
 
-describe.skipIf(!dictPath)('VieNeu text pipeline end to end, with sea-g2p (WebAssembly)', async () => {
-  if (!dictPath) return; // vitest still runs the body of a skipped describe
-  const wasm = await import('../src/g2p/sea_g2p.js');
-  wasm.initSync({ module: fs.readFileSync(new URL('../src/g2p/sea_g2p_bg.wasm', import.meta.url)) });
-  const sea = new wasm.SeaG2p(fs.readFileSync(dictPath!));
-  const g2p: G2p = {
-    normalize: (text, punc) => sea.normalize(text, punc),
-    run: (text, punc) => sea.run(text, punc),
-    puncNorm: (text) => wasm.puncNorm(text),
-  };
+describe.each([
+  ['the pack’s dictionary', fs.existsSync(shardPath), packed],
+  ['the original dictionary', dictPath !== null, async () => fs.readFileSync(dictPath!)],
+] as const)('VieNeu text pipeline end to end, sea-g2p (WebAssembly) with %s', (_, there, dictionary) => {
+  let g2p: G2p;
+  beforeAll(async () => {
+    if (!there) return;
+    const wasm = await import('../src/g2p/sea_g2p.js');
+    wasm.initSync({ module: fs.readFileSync(new URL('../src/g2p/sea_g2p_bg.wasm', import.meta.url)) });
+    const sea = new wasm.SeaG2p(await dictionary());
+    g2p = {
+      normalize: (text, punc) => sea.normalize(text, punc),
+      run: (text, punc) => sea.run(text, punc),
+      puncNorm: (text) => wasm.puncNorm(text),
+    };
+  });
 
-  it.each(fixture.texts)('$text', (t) => {
+  it.skipIf(!there).each(fixture.texts)('$text', (t) => {
     const [chunks, gaps] = normalizeToChunks(t.text, g2p);
     expect(chunks).toEqual(t.chunks);
     expect(gaps).toEqual(t.gaps);

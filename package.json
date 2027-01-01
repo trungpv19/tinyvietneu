@@ -1,17 +1,8 @@
 {
-  "name": "vieneu-tts-web",
-  "version": "0.5.0",
-  "description": "VieNeu-TTS v3 Turbo, Vietnamese text-to-speech, running in the browser: no server, its own WebAssembly SIMD kernels + sea-g2p in WebAssembly.",
-  "author": "ToanPham",
+  "name": "tinyvieneu",
+  "version": "1.0.0",
+  "description": "VieNeu-TTS v3 Turbo, Vietnamese text-to-speech, in the browser with as little memory as we could: int4 weights streamed into WebAssembly memory, no server.",
   "license": "Apache-2.0",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/webdev-toanpham/vieneu-tts-web.git"
-  },
-  "homepage": "https://github.com/webdev-toanpham/vieneu-tts-web#readme",
-  "bugs": {
-    "url": "https://github.com/webdev-toanpham/vieneu-tts-web/issues"
-  },
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -44,7 +35,7 @@
     "typecheck": "tsc --noEmit",
     "demo": "vite --config demo/vite.config.js",
     "demo:build": "vite build --config demo/vite.config.js",
-    "prepare": "npm run build"
+    "model-pack": "uv run --no-project --with numpy --with onnx python scripts/build-model-pack.py .test-data"
   },
   "devDependencies": {
     "onnxruntime-web": "^1.31.1",
@@ -52,5 +43,9 @@
     "typescript": "^7.0.2",
     "vite": "^8.4.1",
     "vitest": "^5.1.2"
-  }
+  },
+  "contributors": [
+    "ToanPham (vieneu-tts-web)"
+  ],
+  "private": true
 }

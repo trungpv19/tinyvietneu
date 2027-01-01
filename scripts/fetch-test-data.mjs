@@ -1,5 +1,6 @@
-// Downloads the large files some tests compare against into .test-data/ (~275 MB):
-// sea-g2p's dictionary, the model's heads and its backbone, at the revisions src/files.ts pins.
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
+// Downloads into .test-data/ (~275 MB) what the model pack is built from (scripts/model_pack_sources.py has the
+// sha256 of each) and some tests compare against: VieNeu's graphs and weights, the codec, sea-g2p's dictionary.
 import { createWriteStream, existsSync, mkdirSync, statSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';

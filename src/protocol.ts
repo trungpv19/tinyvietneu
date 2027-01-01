@@ -1,25 +1,19 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // Messages between VieneuTTS (the page) and the worker running the model.
 
-import type { ModelFileName } from './files';
+import type { PackSource } from './model-pack';
 import type { Int8Kernel } from './simd';
 
 /** Seconds of speech kept ahead of its playback when a sentence is generated in step with it (`realtime: true`). */
 export const REALTIME_LEAD = 2;
 
-/** Formerly where ONNX Runtime found its WebAssembly files; ONNX Runtime is no longer used. */
-export type OrtWasmPaths = string | { mjs?: string; wasm?: string };
-
 export interface WorkerConfig {
-  threads?: number;
-  /** The prefill in a worker of its own (true) or the model's (false); default: by the device's memory. */
-  prefillWorker?: boolean;
+  /** Where the model pack's shards are. */
+  model: PackSource;
   /** false: the plain int8 kernels even where the browser has relaxed SIMD. */
   relaxedSimd?: boolean;
   /** This int8 kernel rather than the fastest (if it runs here), to compare speeds. */
   int8Kernel?: Int8Kernel;
-  files?: Partial<Record<ModelFileName, string>>;
-  /** null: no caching. */
-  cacheName: string | null;
 }
 
 /** Page → worker. `init` comes first, once. */
@@ -35,7 +29,6 @@ export type Request =
 
 /** Worker → page. */
 export type Response =
-  | { type: 'progress'; loaded: number; total: number }
   | { type: 'ready' }
   | { type: 'load-error'; message: string }
   /**
@@ -50,7 +43,7 @@ export type Response =
   | { type: 'done'; id: number; sampleRate: number; stats: SpeechStats }
   | { type: 'error'; id: number; message: string };
 
-/** Where the time of one sentence went, in milliseconds: to compare devices, or tune `threads`. */
+/** Where the time of one sentence went, in milliseconds: to compare devices. */
 export interface SpeechStats {
   /** From the start of the sentence (model loaded, earlier sentences done) to its end. */
   ms: number;
@@ -66,12 +59,10 @@ export interface SpeechStats {
   /** The chunks' frame caps, added up: what `frames` could have been at most. */
   maxFrames: number;
   /**
-   * Preparing each chunk's prompt (text, phonemes) and waiting for the backbone's prefill to
-   * read it. In its own worker it reads the next chunk's prompt during this chunk: only what
-   * is left to wait for counts.
+   * Preparing each chunk's prompt (text, phonemes) and the backbone's prefill reading it.
    */
   prefillMs: number;
-  /** The prefill's own time reading the prompts, wherever it ran (on `threads` threads). */
+  /** The prefill's own time reading the prompts, without the text's. */
   prefillWorkMs: number;
   /** The acoustic decoder, 16 runs a frame. */
   acousticMs: number;

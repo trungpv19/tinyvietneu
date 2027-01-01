@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index 3476bf8..741ed7b 100644
+index 3476bf8..1e6f74d 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -32,6 +32,12 @@ version = "0.6.3"
@@ -15,7 +15,16 @@ index 3476bf8..741ed7b 100644
  [[package]]
  name = "cc"
  version = "1.2.56"
-@@ -210,7 +216,7 @@ dependencies = [
+@@ -82,8 +88,6 @@ checksum = "48c757948c5ede0e46177b7add2e67155f70e33c07fea8284df6576da70b3719"
+ [[package]]
+ name = "fancy-regex"
+ version = "0.13.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "531e46835a22af56d1e3b66f04844bed63158bc094a628bec1d321d9b4c44bf2"
+ dependencies = [
+  "bit-set",
+  "regex-automata",
+@@ -210,7 +214,7 @@ dependencies = [
   "proc-macro2",
   "pyo3-macros-backend",
   "quote",
@@ -24,7 +33,7 @@ index 3476bf8..741ed7b 100644
  ]
  
  [[package]]
-@@ -223,7 +229,7 @@ dependencies = [
+@@ -223,7 +227,7 @@ dependencies = [
   "proc-macro2",
   "pyo3-build-config",
   "quote",
@@ -33,7 +42,7 @@ index 3476bf8..741ed7b 100644
  ]
  
  [[package]]
-@@ -311,6 +317,7 @@ dependencies = [
+@@ -311,6 +315,7 @@ dependencies = [
   "rayon",
   "regex",
   "unicode-normalization",
@@ -41,7 +50,7 @@ index 3476bf8..741ed7b 100644
  ]
  
  [[package]]
-@@ -330,6 +337,17 @@ dependencies = [
+@@ -330,6 +335,17 @@ dependencies = [
   "unicode-ident",
  ]
  
@@ -59,7 +68,7 @@ index 3476bf8..741ed7b 100644
  [[package]]
  name = "target-lexicon"
  version = "0.12.16"
-@@ -371,3 +389,47 @@ name = "unindent"
+@@ -371,3 +387,47 @@ name = "unindent"
  version = "0.2.4"
  source = "registry+https://github.com/rust-lang/crates.io-index"
  checksum = "7264e107f553ccae879d21fbea1d6724ac785e8c3bfc762137959b5802826ef3"
@@ -108,10 +117,10 @@ index 3476bf8..741ed7b 100644
 + "unicode-ident",
 +]
 diff --git a/Cargo.toml b/Cargo.toml
-index 3e9b52e..e62ad42 100644
+index 3e9b52e..c5fa39a 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
-@@ -7,14 +7,23 @@ edition = "2021"
+@@ -7,14 +7,34 @@ edition = "2021"
  name = "sea_g2p_rs"
  crate-type = ["cdylib", "rlib"]
  
@@ -125,9 +134,12 @@ index 3e9b52e..e62ad42 100644
 +
  [dependencies]
 -pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
+-regex = "1.10"
+-fancy-regex = "0.13"
 +pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"], optional = true }
- regex = "1.10"
- fancy-regex = "0.13"
++# Without the DFA engines: their tables cost more memory (and time to build) than short texts gain.
++regex = { version = "1.10", default-features = false, features = ["std", "unicode", "perf-cache", "perf-inline", "perf-literal", "perf-backtrack"] }
++fancy-regex = { version = "0.13", default-features = false, features = ["std", "unicode"] }
  once_cell = "1.19"
 -memmap2 = "0.9"
 -rayon = "1.10"
@@ -139,11 +151,133 @@ index 3e9b52e..e62ad42 100644
  [build-dependencies]
 -pyo3-build-config = "0.23"
 +pyo3-build-config = { version = "0.23", optional = true }
++
++[patch.crates-io]
++fancy-regex = { path = "../fancy-regex-0.13.0" }
++
++[profile.release]
++opt-level = "s"
++lto = "fat"
++codegen-units = 1
++panic = "abort"
++strip = true
+diff --git a/src/core/compact.rs b/src/core/compact.rs
+new file mode 100644
+index 0000000..d4542ab
+--- /dev/null
++++ b/src/core/compact.rs
+@@ -0,0 +1,106 @@
++//! A dictionary small enough to stay compressed in memory (11 MB for the 63 MB `.bin`): the
++//! `merged` and `common` tables only, read by [`super::dict::PhonemeDict`] in place of a SEAP file.
++//!
++//! Layout (little-endian u32 unless noted):
++//!   0  "SEAC", version (1), rows a block
++//!   12 rows of merged, of common
++//!   20 per table: position of its blocks' offsets, of its shared lengths, of its text
++//!   44 position of the symbols: 257 u16 offsets, then their bytes
++//! Rows are sorted by key. A row's key and value (`vi \t en` in common) each start with some
++//! bytes of the row before's (shared lengths, a byte each; none in a block's first row); the
++//! rest is a NUL-terminated string of symbols, each standing for one or more bytes.
++
++use std::cmp::Ordering;
++use std::io;
++
++const TABLES: usize = 2;
++
++struct Table {
++    rows: usize,
++    blocks: usize,
++    shares: usize,
++    text: usize,
++}
++
++pub struct Layout {
++    block: usize,
++    tables: [Table; TABLES],
++    symbols: usize,
++}
++
++fn u32_at(data: &[u8], at: usize) -> io::Result<usize> {
++    data.get(at..at + 4)
++        .map(|b| u32::from_le_bytes(b.try_into().unwrap()) as usize)
++        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Truncated compact dictionary"))
++}
++
++impl Layout {
++    pub fn is_compact(data: &[u8]) -> bool {
++        data.starts_with(b"SEAC")
++    }
++
++    pub fn read(data: &[u8]) -> io::Result<Self> {
++        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "Invalid compact dictionary");
++        let block = u32_at(data, 8)?;
++        if u32_at(data, 4)? != 1 || block == 0 {
++            return Err(invalid());
++        }
++        let table = |t: usize| -> io::Result<Table> {
++            let at = 20 + t * 12;
++            Ok(Table { rows: u32_at(data, 12 + t * 4)?, blocks: u32_at(data, at)?, shares: u32_at(data, at + 4)?, text: u32_at(data, at + 8)? })
++        };
++        let layout = Self { block, tables: [table(0)?, table(1)?], symbols: u32_at(data, 44)? };
++        let fits = |t: &Table| t.blocks + t.rows.div_ceil(block) * 4 <= data.len() && t.shares + t.rows * 2 <= data.len() && t.text <= data.len();
++        if !layout.tables.iter().all(fits) || layout.symbols + 514 > data.len() {
++            return Err(invalid());
++        }
++        Ok(layout)
++    }
++
++    /// Appends the string of symbols at `at` to `out`; returns where the next one starts.
++    fn expand(&self, data: &[u8], mut at: usize, out: &mut Vec<u8>) -> usize {
++        let offset = |c: usize| u16::from_le_bytes([data[self.symbols + c * 2], data[self.symbols + c * 2 + 1]]) as usize;
++        let bytes = self.symbols + 514;
++        while data[at] != 0 {
++            let c = data[at] as usize;
++            out.extend_from_slice(&data[bytes + offset(c)..bytes + offset(c + 1)]);
++            at += 1;
++        }
++        at + 1
++    }
++
++    /// The value of `word` in table `t` (0 merged, 1 common).
++    pub fn lookup(&self, data: &[u8], t: usize, word: &str) -> Option<String> {
++        let table = &self.tables[t];
++        let word = word.as_bytes();
++        let start = |b: usize| table.text + u32::from_le_bytes(data[table.blocks + b * 4..table.blocks + b * 4 + 4].try_into().unwrap()) as usize;
++        let mut key = Vec::with_capacity(64);
++
++        // The last block whose first key is not after `word`.
++        let (mut low, mut high) = (0, table.rows.div_ceil(self.block));
++        while low < high {
++            let mid = (low + high) / 2;
++            key.clear();
++            self.expand(data, start(mid), &mut key);
++            if key.as_slice() <= word { low = mid + 1 } else { high = mid }
++        }
++        let block = low.checked_sub(1)?;
++
++        key.clear();
++        let mut value = Vec::with_capacity(128);
++        let mut at = start(block);
++        for row in block * self.block..((block + 1) * self.block).min(table.rows) {
++            let shares = &data[table.shares + row * 2..table.shares + row * 2 + 2];
++            key.truncate(shares[0] as usize);
++            at = self.expand(data, at, &mut key);
++            value.truncate(shares[1] as usize);
++            at = self.expand(data, at, &mut value);
++            match key.as_slice().cmp(word) {
++                Ordering::Less => {}
++                Ordering::Equal => return String::from_utf8(value).ok(),
++                Ordering::Greater => return None,
++            }
++        }
++        None
++    }
++}
 diff --git a/src/core/dict.rs b/src/core/dict.rs
-index c5f43fd..e82982c 100644
+index c5f43fd..f578088 100644
 --- a/src/core/dict.rs
 +++ b/src/core/dict.rs
-@@ -16,9 +16,33 @@
+@@ -16,9 +16,36 @@
  //!
  //! The mmap is never modified; `scripts/seap.py` is the writer.
  
@@ -151,8 +285,11 @@ index c5f43fd..e82982c 100644
  use memmap2::Mmap;
 +#[cfg(feature = "mmap")]
  use std::fs::File;
++use std::borrow::Cow;
  use std::io;
 +use std::sync::Arc;
++
++use super::compact::Layout;
 +
 +/// The dictionary bytes: a memory map of the file, or bytes already in memory
 +/// (WebAssembly has no file system). Shared, so the normalizer and the G2P
@@ -177,7 +314,7 @@ index c5f43fd..e82982c 100644
  
  /// Section kinds for version-2 language tables.
  pub const SECTION_TH: u32 = 3;
-@@ -32,7 +56,7 @@ pub const SECTION_TH_FREQ: u32 = 4;
+@@ -32,7 +59,7 @@ pub const SECTION_TH_FREQ: u32 = 4;
  pub const SECTION_ID: u32 = 5;
  
  pub struct PhonemeDict {
@@ -186,7 +323,13 @@ index c5f43fd..e82982c 100644
      string_count: u32,
      merged_count: u32,
      common_count: u32,
-@@ -47,9 +71,23 @@ pub struct PhonemeDict {
+@@ -43,13 +70,44 @@ pub struct PhonemeDict {
+     string_base: usize,
+     /// v2 language sections as (kind, entry_count, table_pos).
+     sections: Vec<(u32, u32, usize)>,
++    /// Set when the bytes are a compact dictionary (`compact.rs`) rather than a SEAP file.
++    compact: Option<Layout>,
+ }
  
  impl PhonemeDict {
      pub fn new(path: &str) -> io::Result<Self> {
@@ -209,9 +352,88 @@ index c5f43fd..e82982c 100644
 +    }
  
 +    fn from_storage(mmap: Storage) -> io::Result<Self> {
++        if Layout::is_compact(&mmap) {
++            let compact = Some(Layout::read(&mmap)?);
++            return Ok(Self {
++                mmap,
++                string_count: 0,
++                merged_count: 0,
++                common_count: 0,
++                string_offsets_pos: 0,
++                merged_pos: 0,
++                common_pos: 0,
++                string_base: 0,
++                sections: Vec::new(),
++                compact,
++            });
++        }
          if mmap.len() < 32 || &mmap[0..4] != b"SEAP" {
              return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid dictionary format"));
          }
+@@ -95,6 +153,7 @@ impl PhonemeDict {
+             common_pos,
+             string_base,
+             sections,
++            compact: None,
+         })
+     }
+ 
+@@ -176,7 +235,10 @@ impl PhonemeDict {
+             || self.lookup_common(word).is_some()
+     }
+ 
+-    pub fn lookup_merged(&self, word: &str) -> Option<&str> {
++    pub fn lookup_merged(&self, word: &str) -> Option<Cow<'_, str>> {
++        if let Some(c) = &self.compact {
++            return c.lookup(&self.mmap, 0, word).map(Cow::Owned);
++        }
+         let mut low = 0;
+         let mut high = self.merged_count as i32 - 1;
+ 
+@@ -188,7 +250,7 @@ impl PhonemeDict {
+ 
+             if current_word == word {
+                 let p_id = u32::from_le_bytes(self.mmap[ptr + 4..ptr + 8].try_into().unwrap());
+-                return Some(self.get_string(p_id));
++                return Some(Cow::Borrowed(self.get_string(p_id)));
+             } else if current_word < word {
+                 low = mid + 1;
+             } else {
+@@ -198,7 +260,12 @@ impl PhonemeDict {
+         None
+     }
+ 
+-    pub fn lookup_common(&self, word: &str) -> Option<(&str, &str)> {
++    pub fn lookup_common(&self, word: &str) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
++        if let Some(c) = &self.compact {
++            let both = c.lookup(&self.mmap, 1, word)?;
++            let (vi, en) = both.split_once('\t')?;
++            return Some((Cow::Owned(vi.to_string()), Cow::Owned(en.to_string())));
++        }
+         let mut low = 0;
+         let mut high = self.common_count as i32 - 1;
+ 
+@@ -211,7 +278,7 @@ impl PhonemeDict {
+             if current_word == word {
+                 let vi_id = u32::from_le_bytes(self.mmap[ptr + 4..ptr + 8].try_into().unwrap());
+                 let en_id = u32::from_le_bytes(self.mmap[ptr + 8..ptr + 12].try_into().unwrap());
+-                return Some((self.get_string(vi_id), self.get_string(en_id)));
++                return Some((Cow::Borrowed(self.get_string(vi_id)), Cow::Borrowed(self.get_string(en_id))));
+             } else if current_word < word {
+                 low = mid + 1;
+             } else {
+diff --git a/src/core/mod.rs b/src/core/mod.rs
+index a670d02..162cdcf 100644
+--- a/src/core/mod.rs
++++ b/src/core/mod.rs
+@@ -3,6 +3,7 @@
+ //! pipeline scaffolding as they are extracted from the Vietnamese module.
+ 
+ pub mod abbrev;
++pub mod compact;
+ pub mod dict;
+ pub mod numeric;
+ pub mod roman;
 diff --git a/src/g2p/mod.rs b/src/g2p/mod.rs
 index 936d648..fd8a43e 100644
 --- a/src/g2p/mod.rs
@@ -295,7 +517,7 @@ index fb03329..f9f6882 100644
      pub fn normalize_batch(&self, py: Python<'_>, texts: Vec<String>, punc_norm: bool) -> PyResult<Vec<String>> {
          py.allow_threads(|| {
 diff --git a/src/lang/vi/technical.rs b/src/lang/vi/technical.rs
-index 64de2ac..f72b934 100644
+index 64de2ac..d37c105 100644
 --- a/src/lang/vi/technical.rs
 +++ b/src/lang/vi/technical.rs
 @@ -47,6 +47,14 @@ pub fn init_norm_dict(path: &str) {
@@ -313,6 +535,15 @@ index 64de2ac..f72b934 100644
  pub fn dict_has(word: &str) -> bool {
      NORM_DICT.get()
          .map(|d| d.lookup_merged(word).is_some() || d.lookup_common(word).is_some())
+@@ -61,7 +69,7 @@ pub fn dict_has(word: &str) -> bool {
+ pub fn dict_has_vi(word: &str) -> bool {
+     NORM_DICT.get()
+         .map(|d| {
+-            d.lookup_merged(word).map(|p: &str| !p.starts_with("<en>")).unwrap_or(false)
++            d.lookup_merged(word).map(|p| !p.starts_with("<en>")).unwrap_or(false)
+                 || d.lookup_common(word).is_some()
+         })
+         .unwrap_or(false)
 diff --git a/src/lib.rs b/src/lib.rs
 index 8a6893c..683d379 100644
 --- a/src/lib.rs
@@ -365,7 +596,7 @@ index 8a6893c..683d379 100644
  fn sea_g2p_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
 diff --git a/src/wasm.rs b/src/wasm.rs
 new file mode 100644
-index 0000000..a7f9373
+index 0000000..0bc75c6
 --- /dev/null
 +++ b/src/wasm.rs
 @@ -0,0 +1,53 @@
@@ -387,7 +618,7 @@ index 0000000..a7f9373
 +
 +#[wasm_bindgen]
 +impl SeaG2p {
-+    /// `dict`: the whole `sea_g2p.bin`. One copy serves the normalizer and the G2P engine.
++    /// `dict`: the whole `sea_g2p.bin`, or the compact dictionary (`core/compact.rs`). One copy serves the normalizer and the G2P engine.
 +    #[wasm_bindgen(constructor)]
 +    pub fn new(dict: Vec<u8>) -> Result<SeaG2p, JsError> {
 +        let bytes = Arc::new(dict); // no copy: the bytes JS handed over stay where they are

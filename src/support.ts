@@ -1,8 +1,7 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // Whether a browser can run the model. It needs Web Workers and WebAssembly SIMD (Chrome 91,
-// Firefox 89, Safari 16.4 and later), and room for ~400 MB of model. The rest only makes it
-// faster or lighter: a cross-origin-isolated page reads the prompts on several threads;
-// relaxed SIMD (Chrome) runs the int8 products and the codec ~2× faster; the Cache API keeps
-// the download for the next visit.
+// Firefox 89, Safari 16.4 and later), and room for the model. Relaxed SIMD (Chrome) only
+// makes it faster: the int8 products and the codec run ~2× faster.
 
 export type SupportIssue =
   /** No Web Workers or no WebAssembly SIMD. */

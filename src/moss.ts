@@ -1,3 +1,4 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // The MOSS audio codec's streaming decoder (moss_audio_tokenizer_decode_step.onnx) run here
 // rather than in ONNX Runtime. Its fp32 matrix products are about as fast as ONNX Runtime's
 // (simd.ts sgemm); what this saves is the rest: attention only over the cache positions
@@ -18,7 +19,9 @@
 // embedding on interleaved pairs, causal within its window, over the cache) and a GELU
 // feed-forward (1024), each scaled (layer scale) into the residual; output_proj.
 
-import type { CodecSpec } from './codec';
+import type { CodecSpec, CodecStage } from './codec';
+import { LayerCache } from './codec-cache';
+import { ArenaTensors, arenaBytes, type PackTensor } from './model-pack';
 import { readNodes, readTensors, type OnnxTensor } from './onnx';
 import { SimdArena } from './simd';
 
@@ -33,21 +36,54 @@ export const SAMPLES_PER_FRAME = 3840;
 /** New positions whose attention is computed at once (a multiple of 4): their scores stay in the cache. */
 const ATTENTION_ROWS = 16;
 
+/** Rows of the feed-forward computed at once. */
+const FF_ROWS = 128;
+/** Floats of the largest matrix (the quantizers' 512 × 768). */
+const MAX_MATRIX = 512 * 768;
+
 const roundUp = (n: number, m: number) => Math.ceil(n / m) * m;
+
+/** Rotary frequencies, as the graph computes them: exp(i · (1/64) · -ln(1e8)), base 1e4. */
+function rotaryFrequencies(): Float32Array {
+  const step = f(f(1 / HEAD) * f(-18.42068099975586));
+  return Float32Array.from({ length: HEAD / 2 }, (_, k) => f(Math.exp(f(k * step))));
+}
+
+/** Positions a frame becomes in each transformer, and its cache's columns. */
+const planOf = (stages: CodecStage[], maxFrames: number) =>
+  stages.map((s, i) => {
+    const rate = 4 * 2 ** i;
+    return { ...s, rate, cap: roundUp(s.context + rate * maxFrames, 16) };
+  });
+
+/** The transformers of the graph, from the description of its caches. */
+function stagesOf(spec: CodecSpec): CodecStage[] {
+  const contexts = new Map<number, number[]>();
+  for (const c of spec.attention_caches) {
+    const list = contexts.get(c.decoder_index) ?? [];
+    list[c.layer_index] = c.context;
+    contexts.set(c.decoder_index, list);
+  }
+  return [...contexts.keys()].sort((p, q) => p - q).map((d) => {
+    const ctx = contexts.get(d)!;
+    if (ctx.some((c) => c !== ctx[0])) throw new Error('codec: windows differ within a transformer');
+    return { layers: ctx.length, context: ctx[0], decoder: d };
+  });
+}
+
+/** A matrix by rows: floats in the arena, or int8 with a scale a row, expanded when it is used. */
+type Matrix = Float32Array | { q: Int8Array; scale: Float32Array };
 
 interface Layer {
   ln1: [Float32Array, Float32Array];
   ln2: [Float32Array, Float32Array];
   scale1: Float32Array;
   scale2: Float32Array;
-  inProj: Float32Array; // [DIM][3·DIM]
-  outProj: Float32Array; // [DIM][DIM]
-  ffn0: Float32Array; // [DIM][FF]
-  ffn2: Float32Array; // [FF][DIM]
-  /** Keys of the cache, transposed: [HEADS][HEAD][cap] (scaled by √(1/√HEAD), as the graph scales them) */
-  keys: Float32Array;
-  /** [HEADS][cap][HEAD] */
-  values: Float32Array;
+  inProj: Matrix; // [DIM][3·DIM]
+  outProj: Matrix; // [DIM][DIM]
+  ffn0: Matrix; // [DIM][FF]
+  ffn2: Matrix; // [FF][DIM]
+  cache: LayerCache;
 }
 
 interface Stage {
@@ -58,8 +94,8 @@ interface Stage {
   context: number;
   /** Cache columns: the window plus the most new positions in a call, rounded up to 16. */
   cap: number;
-  inputProj: Float32Array; // [inDim][DIM]
-  outputProj: Float32Array; // [DIM][outDim]
+  inputProj: Matrix; // [inDim][DIM]
+  outputProj: Matrix; // [DIM][outDim]
   layers: Layer[];
   /** Positions in the caches, and positions seen so far (the next one's position). */
   used: number;
@@ -71,7 +107,7 @@ export class MossDecoder {
   private readonly codebooks: Float32Array[]; // [1024][8] each
   private readonly quantProj: Float32Array[]; // [512][8] each (Conv weights)
   private readonly quantBias: Float32Array[];
-  private readonly outProj: Float32Array; // [512][768], transposed Conv weight
+  private readonly outProj: Matrix; // [512][768], transposed Conv weight
   private readonly outBias: Float32Array;
   // Scratch
   private readonly z: Float32Array;
@@ -85,33 +121,113 @@ export class MossDecoder {
   private readonly out: Float32Array;
   private readonly cos: Float32Array;
   private readonly sin: Float32Array;
+  /** The cache of the attention head at work, as floats. Keys transposed: [HEAD][cap] (scaled by √(1/√HEAD), as the graph scales them). */
+  private readonly keys: Float32Array;
+  /** [cap][HEAD] */
+  private readonly values: Float32Array;
+  /** The new positions' keys and values, of all heads: [HEADS][HEAD][maxS] and [HEADS][maxS][HEAD]. */
+  private readonly newKeys: Float32Array;
+  private readonly newValues: Float32Array;
+  private readonly maxS: number;
+  /** An int8 matrix, expanded to be used. */
+  private readonly expanded: Float32Array;
 
   private constructor(
     private readonly arena: SimdArena,
     private readonly stages: Stage[],
     private readonly maxFrames: number,
-    parts: { codebooks: Float32Array[]; quantProj: Float32Array[]; quantBias: Float32Array[]; outProj: Float32Array; outBias: Float32Array },
+    parts: { codebooks: Float32Array[]; quantProj: Float32Array[]; quantBias: Float32Array[]; outProj: Matrix; outBias: Float32Array },
   ) {
     this.codebooks = parts.codebooks;
     this.quantProj = parts.quantProj;
     this.quantBias = parts.quantBias;
     this.outProj = parts.outProj;
     this.outBias = parts.outBias;
-    const maxS = Math.max(...stages.map((s) => s.rate)) * maxFrames;
-    const maxCap = Math.max(...stages.map((s) => s.cap));
-    const maxIn = Math.max(...stages.map((s) => s.inDim));
-    const maxOut = Math.max(...stages.map((s) => s.outDim));
+    const { maxS, maxCap, maxIn, maxOut } = MossDecoder.sizes(stages, maxFrames);
     this.z = arena.alloc(roundUp(maxFrames, 4) * 512);
-    this.x = arena.alloc(maxS * maxIn);
+    this.x = arena.alloc(maxIn);
     this.h = arena.alloc(maxS * DIM);
     this.a = arena.alloc(maxS * DIM);
     this.qkv = arena.alloc(maxS * 3 * DIM);
     this.scores = arena.alloc(ATTENTION_ROWS * maxCap);
     this.attn = arena.alloc(maxS * DIM);
-    this.ff = arena.alloc(maxS * FF);
-    this.out = arena.alloc(Math.max(maxS * maxOut, roundUp(maxFrames, 4) * 768));
+    this.ff = arena.alloc(FF_ROWS * FF);
+    this.out = arena.alloc(maxOut);
+    this.keys = arena.alloc(HEAD * maxCap);
+    this.values = arena.alloc(HEAD * maxCap);
+    this.newKeys = arena.alloc(DIM * maxS);
+    this.newValues = arena.alloc(DIM * maxS);
+    this.maxS = maxS;
+    this.expanded = arena.alloc(MAX_MATRIX);
     this.cos = arena.alloc(maxS * (HEAD / 2));
     this.sin = arena.alloc(maxS * (HEAD / 2));
+  }
+
+  private static sizes(stages: Array<{ rate: number; cap: number; inDim: number; outDim: number }>, maxFrames: number) {
+    const most = (of: (s: { rate: number; cap: number; inDim: number; outDim: number }) => number) => Math.max(...stages.map(of));
+    return {
+      maxS: most((s) => s.rate) * maxFrames,
+      maxCap: most((s) => s.cap),
+      /** Floats of a stage's input, and of its output (the quantizers' too). */
+      maxIn: most((s) => s.rate * s.inDim) * maxFrames,
+      maxOut: Math.max(most((s) => s.rate * s.outDim) * maxFrames, roundUp(maxFrames, 4) * 768),
+    };
+  }
+
+  /** An arena for `weightBytes` of weights and the scratch. */
+  private static arena(weightBytes: number, stages: Array<Parameters<typeof MossDecoder.sizes>[0][number] & CodecStage>, maxFrames: number): SimdArena {
+    const { maxS, maxCap, maxIn, maxOut } = MossDecoder.sizes(stages, maxFrames);
+    const scratch = roundUp(maxFrames, 4) * 512 + maxIn + maxS * (DIM * 8 + HEAD) + ATTENTION_ROWS * maxCap + FF_ROWS * FF + maxOut + 2 * HEAD * maxCap + MAX_MATRIX + 18 * 16;
+    const caches = stages.reduce((n, s) => n + s.layers * LayerCache.bytes(s.context), 0);
+    return new SimdArena(weightBytes + scratch * 4 + caches);
+  }
+
+  /**
+   * The decoder of the model pack's weights, for calls of at most `maxFrames` frames: `read`
+   * puts its `tensors` where it is given (ModelPack.read).
+   */
+  static async fromPack(tensors: PackTensor[], read: (place: ArenaTensors['place']) => Promise<void>, transformers: CodecStage[], maxFrames: number): Promise<MossDecoder> {
+    const shape = (name: string) => {
+      const t = tensors.find((x) => x.name === name);
+      if (!t) throw new Error(`codec: ${name} missing`);
+      return t.shape;
+    };
+    const plan = planOf(transformers, maxFrames).map((p, i) => ({ ...p, inDim: shape(`${i}.input.w`)[0], outDim: shape(`${i}.output.w`)[1] }));
+    const arena = MossDecoder.arena(arenaBytes(tensors), plan, maxFrames);
+    const t = new ArenaTensors(arena);
+    await read(t.place);
+    const matrix = (name: string): Matrix => ({ q: t.int8(`${name}.w`), scale: t.float(`${name}.scale`) });
+    const stages = plan.map((p, i): Stage => ({
+      ...p,
+      inputProj: matrix(`${i}.input`),
+      outputProj: matrix(`${i}.output`),
+      layers: Array.from({ length: p.layers }, (_, l): Layer => {
+        const at = `${i}.${l}`;
+        return {
+          ln1: [t.float(`${at}.ln1.w`), t.float(`${at}.ln1.b`)],
+          ln2: [t.float(`${at}.ln2.w`), t.float(`${at}.ln2.b`)],
+          scale1: t.float(`${at}.scale1`),
+          scale2: t.float(`${at}.scale2`),
+          inProj: matrix(`${at}.qkv`),
+          outProj: matrix(`${at}.o`),
+          ffn0: matrix(`${at}.ffn0`),
+          ffn2: matrix(`${at}.ffn2`),
+          cache: new LayerCache(arena, p.context),
+        };
+      }),
+      used: 0,
+      offset: 0,
+      invFreq: rotaryFrequencies(),
+    }));
+    const each = (name: string) => Array.from({ length: 16 }, (_, q) => t.float(`${name}.${q}`));
+    return new MossDecoder(arena, stages, maxFrames, { codebooks: each('codebook'), quantProj: each('quantProj'), quantBias: each('quantBias'), outProj: matrix('quantOut'), outBias: t.float('quantOutBias') });
+  }
+
+  /** `m` as floats, until the next call. */
+  private floats(m: Matrix): Float32Array {
+    if (m instanceof Float32Array) return m;
+    this.arena.expand8(m.q, m.scale, m.scale.length, m.q.length / m.scale.length, this.expanded);
+    return this.expanded;
   }
 
   /**
@@ -126,50 +242,41 @@ export class MossDecoder {
       const [, offset, length] = t.external.split(':').map(Number);
       return data.subarray(offset, offset + length);
     };
+    /** Views into `data` where they can be (weights are copied into the arena once); what is kept as is, `own`s its bytes. */
     const get = (name: string) => {
       const t = tensors.get(name);
       if (!t) throw new Error(`codec: ${name} missing`);
-      return { dims: t.dims, data: new Float32Array(bytesOf(t).slice().buffer) };
+      const bytes = bytesOf(t);
+      return { dims: t.dims, data: bytes.byteOffset % 4 ? new Float32Array(bytes.slice().buffer) : new Float32Array(bytes.buffer, bytes.byteOffset, bytes.length / 4) };
     };
+    const own = (name: string) => get(name).data.slice();
 
     // The quantizers: one Conv each (8 → 512), then output_proj (512 → 768).
     const convs = nodes.filter((n) => n.op === 'Conv');
     const quant = convs.slice(0, 16);
     const last = convs[16];
     if (convs.length !== 17 || !last) throw new Error('codec: unexpected Convs');
-    const codebooks = Array.from({ length: 16 }, (_, q) => get(`model.quantizer.quantizers.${q}.codebook.weight`).data);
-    const quantBias = quant.map((n) => get(n.inputs[2]).data);
-    const quantProj = quant.map((n) => get(n.inputs[1]).data);
+    const codebooks = Array.from({ length: 16 }, (_, q) => own(`model.quantizer.quantizers.${q}.codebook.weight`));
+    const quantBias = quant.map((n) => own(n.inputs[2]));
+    const quantProj = quant.map((n) => own(n.inputs[1]));
     quant.forEach((n, q) => {
       if (n.inputs[2] !== `model.quantizer.quantizers.${q}.out_proj.bias`) throw new Error('codec: quantizers out of order');
     });
 
-    // The transformers, from the cache description: decoder index → windows of its layers.
-    const contexts = new Map<number, number[]>();
-    for (const c of spec.attention_caches) {
-      const list = contexts.get(c.decoder_index) ?? [];
-      list[c.layer_index] = c.context;
-      contexts.set(c.decoder_index, list);
-    }
-    const decoders = [...contexts.keys()].sort((p, q) => p - q);
+    const transformers = planOf(stagesOf(spec), maxFrames);
     // Their MatMuls with weights, in order: input_proj, (in_proj, out_proj, ffn.0, ffn.2) per layer, output_proj.
     const matmuls = nodes.filter((n) => n.op === 'MatMul' && tensors.has(n.inputs[1])).map((n) => get(n.inputs[1]));
-    const expected = decoders.reduce((s, d) => s + 2 + 4 * contexts.get(d)!.length, 0);
+    const expected = transformers.reduce((s, p) => s + 2 + 4 * p.layers, 0);
     if (matmuls.length !== expected) throw new Error(`codec: ${matmuls.length} MatMuls, expected ${expected}`);
 
-    // Arena: weights, caches, scratch.
-    const plan = decoders.map((d, i) => {
-      const ctx = contexts.get(d)!;
-      const rate = 4 * 2 ** i;
-      if (ctx.some((c) => c !== ctx[0])) throw new Error('codec: windows differ within a transformer');
-      return { d, layers: ctx.length, context: ctx[0], rate, cap: roundUp(ctx[0] + rate * maxFrames, 16) };
+    let first = 0;
+    const plan = transformers.map((p) => {
+      const at = first;
+      first += 2 + 4 * p.layers;
+      return { ...p, inDim: matmuls[at].dims[0], outDim: matmuls[first - 1].dims[1] };
     });
     const weightFloats = matmuls.reduce((s, m) => s + m.data.length + 4, 0) + 512 * 768 + 4 + plan.reduce((s, p) => s + p.layers * 2 * (DIM + 4), 0);
-    const cacheFloats = plan.reduce((s, p) => s + p.layers * 2 * (HEADS * HEAD * p.cap + 4), 0);
-    const maxS = plan[plan.length - 1].rate * maxFrames;
-    const maxCap = Math.max(...plan.map((p) => p.cap));
-    const scratchFloats = roundUp(maxFrames, 4) * 512 + maxS * (384 + DIM * 2 + 3 * DIM + DIM + FF + 768 + HEAD) + ATTENTION_ROWS * maxCap + roundUp(maxFrames, 4) * 768 + 16 * 12;
-    const arena = new SimdArena((weightFloats + cacheFloats + scratchFloats) * 4 + 64);
+    const arena = MossDecoder.arena(weightFloats * 4, plan, maxFrames);
     const inArena = (src: Float32Array) => {
       const dst = arena.alloc(src.length);
       dst.set(src);
@@ -183,42 +290,34 @@ export class MossDecoder {
     let m = 0;
     const stages = plan.map((p): Stage => {
       const inputProj = matmuls[m++];
-      const pre = `model.decoder.${p.d}.transformer.layers`;
+      const pre = `model.decoder.${p.decoder}.transformer.layers`;
       const layers = Array.from({ length: p.layers }, (_, l): Layer => {
         const [inProj, outProjL, ffn0, ffn2] = [matmuls[m++], matmuls[m++], matmuls[m++], matmuls[m++]];
         if (inProj.dims.join() !== `${DIM},${3 * DIM}` || ffn0.dims.join() !== `${DIM},${FF}`) throw new Error('codec: unexpected layer shapes');
         return {
-          ln1: [get(`${pre}.${l}.norm1.weight`).data, get(`${pre}.${l}.norm1.bias`).data],
-          ln2: [get(`${pre}.${l}.norm2.weight`).data, get(`${pre}.${l}.norm2.bias`).data],
+          ln1: [own(`${pre}.${l}.norm1.weight`), own(`${pre}.${l}.norm1.bias`)],
+          ln2: [own(`${pre}.${l}.norm2.weight`), own(`${pre}.${l}.norm2.bias`)],
           scale1: inArena(get(`${pre}.${l}.layer_scale_1.scale`).data),
           scale2: inArena(get(`${pre}.${l}.layer_scale_2.scale`).data),
           inProj: inArena(inProj.data),
           outProj: inArena(outProjL.data),
           ffn0: inArena(ffn0.data),
           ffn2: inArena(ffn2.data),
-          keys: arena.alloc(HEADS * HEAD * p.cap),
-          values: arena.alloc(HEADS * p.cap * HEAD),
+          cache: new LayerCache(arena, p.context),
         };
       });
       const outputProj = matmuls[m++];
-      // Rotary frequencies, as the graph computes them: exp(i · (1/64) · -ln(1e8)), base 1e4.
-      const step = f(f(1 / HEAD) * f(-18.42068099975586));
-      const invFreq = Float32Array.from({ length: HEAD / 2 }, (_, k) => f(Math.exp(f(k * step))));
       return {
-        rate: p.rate,
-        inDim: inputProj.dims[0],
-        outDim: outputProj.dims[1],
-        context: p.context,
-        cap: p.cap,
+        ...p,
         inputProj: inArena(inputProj.data),
         outputProj: inArena(outputProj.data),
         layers,
         used: 0,
         offset: 0,
-        invFreq,
+        invFreq: rotaryFrequencies(),
       };
     });
-    return new MossDecoder(arena, stages, maxFrames, { codebooks, quantProj, quantBias, outProj, outBias: get(last.inputs[2]).data });
+    return new MossDecoder(arena, stages, maxFrames, { codebooks, quantProj, quantBias, outProj, outBias: own(last.inputs[2]) });
   }
 
   /** A new stream (a chunk's audio): empty caches, positions from 0. */
@@ -245,7 +344,7 @@ export class MossDecoder {
           z[t * 512 + o] = f(z[t * 512 + o] + f(f(s) + b[o]));
         }
       }
-    arena.sgemm(K4, 512, 768, z, 512, this.outProj, 768, out, 768);
+    arena.sgemm(K4, 512, 768, z, 512, this.floats(this.outProj), 768, out, 768);
     for (let t = 0; t < K; t++) for (let o = 0; o < 768; o++) out[t * 768 + o] = f(out[t * 768 + o] + this.outBias[o]);
 
     // The transformers, each fed by the previous one's output, upsampled.
@@ -272,8 +371,8 @@ export class MossDecoder {
 
   /** One transformer over S new positions in this.x; its output in this.out. */
   private transformer(stage: Stage, S: number): void {
-    const { arena, x, h, a, qkv, scores, attn, ff, out, cos, sin } = this;
-    arena.sgemm(S, stage.inDim, DIM, x, stage.inDim, stage.inputProj, DIM, h, DIM);
+    const { arena, x, h, a, qkv, scores, attn, ff, out, cos, sin, keys, values, newKeys, newValues, maxS } = this;
+    arena.sgemm(S, stage.inDim, DIM, x, stage.inDim, this.floats(stage.inputProj), DIM, h, DIM);
     // Rotary embedding of the new positions.
     const half = HEAD / 2;
     for (let i = 0; i < S; i++) {
@@ -287,16 +386,19 @@ export class MossDecoder {
     const s = f(Math.sqrt(f(1 / f(Math.sqrt(HEAD)))));
     const { used, context, cap } = stage;
     const L = used + S;
+    const drop = Math.max(0, L - context);
 
     for (const layer of stage.layers) {
       layerNorm(h, S, layer.ln1, a);
-      arena.sgemm(S, DIM, 3 * DIM, a, DIM, layer.inProj, 3 * DIM, qkv, 3 * DIM);
+      arena.sgemm(S, DIM, 3 * DIM, a, DIM, this.floats(layer.inProj), 3 * DIM, qkv, 3 * DIM);
       // q and k: each pair (x0, x1) rotated by its position's angle and scaled, (x0·cos − x1·sin)·s
-      // and (x0·sin + x1·cos)·s; k and v into the caches at the new positions.
-      arena.rotary(qkv, cos, sin, layer.keys, layer.values, S, used, cap, s);
+      // and (x0·sin + x1·cos)·s.
+      arena.rotary(qkv, cos, sin, newKeys, newValues, S, 0, maxS, s);
       for (let hd = 0; hd < HEADS; hd++) {
-        const keys = layer.keys.subarray(hd * HEAD * cap);
-        const values = layer.values.subarray(hd * cap * HEAD);
+        // The head's keys and values: the cache's, then the new positions'.
+        layer.cache.load(hd, used, cap, keys, values);
+        for (let d = 0; d < HEAD; d++) for (let i = 0, at = (hd * HEAD + d) * maxS; i < S; i++) keys[d * cap + used + i] = newKeys[at + i];
+        values.set(newValues.subarray(hd * maxS * HEAD, (hd * maxS + S) * HEAD), used * HEAD);
         // Query i (position offset + i) sees keys used + i - context + 1 … used + i: a block of
         // rows is scored against the keys from its first row's window to its last row's own
         // position. From a multiple of 16: the softmax adds each key on the lane it would have
@@ -316,23 +418,21 @@ export class MossDecoder {
           arena.sgemm(n, to - from, HEAD, scores, width, values.subarray(from * HEAD), HEAD, attn.subarray(i0 * DIM + hd * HEAD), DIM);
         }
       }
-      arena.sgemm(S, DIM, DIM, attn, DIM, layer.outProj, DIM, a, DIM);
+      layer.cache.store(used, S, drop, maxS, newKeys, newValues);
+      arena.sgemm(S, DIM, DIM, attn, DIM, this.floats(layer.outProj), DIM, a, DIM);
       arena.scaleAdd(h, a, layer.scale1, S, DIM);
       layerNorm(h, S, layer.ln2, a);
-      arena.sgemm(S, DIM, FF, a, DIM, layer.ffn0, FF, ff, FF);
-      arena.gelu(ff, S * FF);
-      arena.sgemm(S, FF, DIM, ff, FF, layer.ffn2, DIM, a, DIM);
+      // A few rows at a time: their FF values take less memory. The matrices are expanded in turn.
+      for (let r0 = 0; r0 < S; r0 += FF_ROWS) {
+        const n = Math.min(FF_ROWS, S - r0);
+        const rows = a.subarray(r0 * DIM);
+        arena.sgemm(n, DIM, FF, rows, DIM, this.floats(layer.ffn0), FF, ff, FF);
+        arena.gelu(ff, n * FF);
+        arena.sgemm(n, FF, DIM, ff, FF, this.floats(layer.ffn2), DIM, rows, DIM);
+      }
       arena.scaleAdd(h, a, layer.scale2, S, DIM);
     }
-    arena.sgemm(S, DIM, stage.outDim, h, DIM, stage.outputProj, stage.outDim, out, stage.outDim);
-
-    // Keep the last `context` positions of the caches.
-    const drop = Math.max(0, L - context);
-    if (drop)
-      for (const layer of stage.layers) {
-        for (let r = 0; r < HEADS * HEAD; r++) layer.keys.copyWithin(r * cap, r * cap + drop, r * cap + L);
-        for (let hd = 0; hd < HEADS; hd++) layer.values.copyWithin(hd * cap * HEAD, (hd * cap + drop) * HEAD, (hd * cap + L) * HEAD);
-      }
+    arena.sgemm(S, DIM, stage.outDim, h, DIM, this.floats(stage.outputProj), stage.outDim, out, stage.outDim);
     stage.used = L - drop;
     stage.offset += S;
   }

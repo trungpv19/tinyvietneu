@@ -1,8 +1,8 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 import { describe, expect, it } from 'vitest';
 import { matvec } from '../src/model';
-import { RELAXED_SIMD, SimdArena, bestInt8Kernel, int8KernelFor, type Int8Kernel } from '../src/simd';
+import { RELAXED_SIMD, SimdArena, bestInt8Kernel, int4At, int4Bytes, int8KernelFor, type Int8Kernel } from '../src/simd';
 import { quantize } from '../src/layers';
-import { SerialPool, columns } from '../src/pool';
 
 describe('SimdArena', () => {
   it('multiplies int16 rows by int8 matrices exactly (qgemv)', () => {
@@ -267,9 +267,9 @@ describe('SimdArena qgemm and quant16 (the prefill’s int8 MatMuls)', () => {
 const BYTE_KERNELS: Int8Kernel[] = ['extmul', 'extmul2', ...(RELAXED_SIMD ? (['rdot7'] as const) : []), ...(bestInt8Kernel() === 'rdot8' ? (['rdot8'] as const) : [])];
 
 /** The same int8 product in two arenas, 'dot16' and another kernel: weights, scales and inputs alike. */
-function pair(k: number, n: number, rows: number, other: Int8Kernel, shared = false) {
+function pair(k: number, n: number, rows: number, other: Int8Kernel) {
   const make = (kernel: Int8Kernel) => {
-    const arena = new SimdArena(k * n + n * 8 + rows * (k * 2 + (k + n) * 4) * 2 + 1024, { maxK: k, maxN: n, kernel, shared });
+    const arena = new SimdArena(k * n + n * 8 + rows * (k * 2 + (k + n) * 4) * 2 + 1024, { maxK: k, maxN: n, kernel });
     const w = Int8Array.from({ length: k * n }, (_, i) => ((i * 2654435761) >>> 24) - 128);
     const scale = arena.alloc(n);
     scale.forEach((_, j) => (scale[j] = 0.001 + (j % 7) * 0.0003));
@@ -346,38 +346,6 @@ describe.each(BYTE_KERNELS)('The int8 kernel %s', (kernel) => {
   });
 });
 
-describe('qgemm on several threads (pool.ts)', () => {
-  it('splits the columns in multiples of 16 that cover them all', () => {
-    for (const [n, threads] of [[768, 4], [1280, 3], [6144, 6], [208, 4]]) {
-      const parts = Array.from({ length: threads }, (_, i) => columns(n, threads, i));
-      expect(parts[0][0]).toBe(0);
-      expect(parts[threads - 1][1]).toBe(n);
-      parts.forEach(([from, to], i) => {
-        expect(from % 16).toBe(0);
-        if (i) expect(from).toBe(parts[i - 1][1]);
-        expect(to - from).toBeGreaterThan(0);
-      });
-    }
-  });
-
-  it('gives what one thread gives, on a shared memory (every kernel)', () => {
-    const [rows, k, n] = [12, 768, 1280];
-    for (const m of BYTE_KERNELS.flatMap((kernel, i) => {
-      const { plain, bytes } = pair(k, n, rows, kernel, true);
-      return i ? [bytes] : [plain, bytes];
-    })) {
-      expect(m.arena.memory.buffer).toBeInstanceOf(SharedArrayBuffer);
-      const quant = m.arena.quantRows(m.x, rows, k, rows, m.q);
-      m.arena.qgemm(m.q, rows, m.L, quant, m.out);
-      const one = m.out.slice();
-      m.out.fill(0);
-      m.arena.useThreads(new SerialPool(3, m.arena.memory, m.arena.kernel));
-      m.arena.qgemm(m.q, rows, m.L, quant, m.out);
-      expect(m.out).toEqual(one);
-    }
-  });
-});
-
 describe('SimdArena matvec8 (logits against an int8 table)', () => {
   it('scores rows as the float matvec scores their dequantized values, to the vector’s 14 bits', async () => {
     const { EmbeddingRows } = await import('../src/model');
@@ -394,6 +362,30 @@ describe('SimdArena matvec8 (logits against an int8 table)', () => {
     arena.matvec8(table, 7, rows - 7, H, vec, 5, got);
     const scale = Math.max(...want.map(Math.abs));
     got.forEach((x, r) => expect(Math.abs(x - want[r])).toBeLessThan(scale * 1e-3));
+  });
+
+  it('takes rows a stride apart, and writes into the arena from an offset', () => {
+    const [H, stride, rows, base, oo] = [48, 80, 9, 2, 5];
+    const arena = new SimdArena(rows * stride + (2 * rows + oo) * 4 + 256, { h: stride, maxRows: 16 });
+    const int8 = arena.allocInt8(rows * stride);
+    int8.forEach((_, i) => (int8[i] = ((i * 73) % 255) - 127)); // what is past H in each row must not count
+    const scales = arena.alloc(rows);
+    scales.forEach((_, r) => (scales[r] = 0.01 * (r + 1)));
+    const vec = Float32Array.from({ length: H }, (_, i) => Math.cos(i * 0.3));
+    const want = Array.from({ length: rows - base }, (_, r) => {
+      let sum = 0;
+      for (let i = 0; i < H; i++) sum += int8[(base + r) * stride + i] * vec[i];
+      return sum * scales[base + r];
+    });
+    const inside = arena.alloc(rows - base + oo).fill(7);
+    const outside = new Float32Array(rows - base + oo).fill(7);
+    for (const out of [inside, outside]) {
+      arena.matvec8({ int8, scales }, base, rows - base, H, vec, 0, out, stride, oo);
+      expect([...out.subarray(0, oo)]).toEqual(new Array(oo).fill(7));
+      want.forEach((w, r) => expect(Math.abs(out[oo + r] - w)).toBeLessThan(1e-2));
+    }
+    expect([...inside]).toEqual([...outside]);
+    expect(() => arena.matvec8({ int8, scales }, base, rows - base + 1, H, vec, 0, outside, stride)).toThrow('sizes');
   });
 
   it.skipIf(!RELAXED_SIMD)('scores the same by the relaxed dot product, bit for bit (matvec8r)', async () => {
@@ -427,5 +419,106 @@ describe('SimdArena matvec8 (logits against an int8 table)', () => {
       const step = t.scales![r];
       row.forEach((v, i) => expect(Math.abs(v - data[r * H + i])).toBeLessThanOrEqual(step / 2 + 1e-7));
     }
+  });
+});
+
+/** q · factor of an int4 matrix. */
+function raw4(w: Int8Array, k: number, row: number, column: number): number {
+  const block = ((column >> 4) * (k >> 5) + (row >> 5)) * 272;
+  const i = ((row & 28) << 4) | ((column & 15) << 2) | (row & 3);
+  return (((w[block + 16 + (i >> 5) * 16 + (i & 15)] >> ((i & 16) >> 2)) & 15) - 8) * w[block + (column & 15)];
+}
+function sums4(arena: SimdArena, w: Int8Array, k: number, n: number): Int32Array {
+  const sums = arena.allocInt32(n);
+  for (let r = 0; r < k; r++) for (let c = 0; c < n; c++) sums[c] += raw4(w, k, r, c);
+  return sums;
+}
+/** x quantized as DynamicQuantizeLinear, times the matrix, in JavaScript. */
+function exactly(w: Int8Array, x: Float32Array, k: number, n: number, rows: number, scale: Float32Array): Float64Array {
+  const f = Math.fround;
+  const [lo, hi] = [Math.min(0, ...x), Math.max(0, ...x)];
+  const s = f(f(hi - lo) / 255);
+  const even = (v: number) => { const r = Math.round(v); return Math.abs(v % 1) === 0.5 && r % 2 ? r - 1 : r; };
+  const zp = even(Math.min(255, Math.max(0, f(0 - f(lo / s)))));
+  const q = Array.from(x, (v) => Math.min(255, Math.max(0, even(f(v / s)) + zp)) - zp);
+  const out = new Float64Array(rows * n);
+  for (let c = 0; c < n; c++) for (let r = 0; r < rows; r++) {
+    let sum = 0;
+    for (let i = 0; i < k; i++) sum += q[r * k + i] * raw4(w, k, i, c);
+    out[r * n + c] = (sum / 8) * s * scale[c];
+  }
+  return out;
+}
+
+describe.each(BYTE_KERNELS)('int4 weights, with the kernel %s', (kernel) => {
+  /** An int4 matrix of any bytes, and the same as int8. */
+  function matrices(k: number, n: number, rows: number) {
+    const make = (int4: boolean) => new SimdArena(int4Bytes(k, n) + k * n + n * 8 + rows * (k * 2 + (k + n) * 4) * 2 + 1024, { maxK: k, maxN: n, int4, kernel });
+    const [four, eight] = [make(true), make(false)];
+    const w4 = four.allocInt8(int4Bytes(k, n));
+    w4.forEach((_, i) => (w4[i] = (i * 2654435761) >>> 24));
+    for (let i = 0; i < w4.length; i++) if (i % 272 < 16 && w4[i] === -128) w4[i] = -127; // the factors
+    const w8 = Int8Array.from({ length: k * n }, (_, i) => int4At(w4, k, Math.floor(i / n), i % n));
+    const matrix = (arena: SimdArena, w: Int8Array, int4: boolean) => {
+      const scale = arena.alloc(n);
+      scale.forEach((_, j) => (scale[j] = 0.001 + (j % 7) * 0.0003));
+      const x = arena.alloc(rows * k);
+      x.forEach((_, i) => (x[i] = Math.sin(i * 0.731) * 3 - 0.4 + (i % 5 === 0 ? 2 : 0)));
+      return { arena, x, q: arena.allocInt16(rows * k), out: arena.alloc(rows * n), L: { k, n, w, int4, scale, sums: int4 ? sums4(arena, w4, k, n) : arena.columnSums(w8, k, n) } };
+    };
+    return { w4, w8, a: matrix(four, w4, true), b: matrix(eight, eight.packInt8(w8, k, n), false) };
+  }
+
+  it('multiplies as the int8 matrix it stands for, bit for bit (qlinear and qgemm)', () => {
+    for (const [k, n, rows] of [[768, 1280, 4], [32, 16, 1], [3072, 768, 1], [64, 48, 8]]) {
+      const { w4, w8, a, b } = matrices(k, n, rows);
+      expect(w8.reduce((m, v) => Math.max(m, Math.abs(v)), 0)).toBeLessThanOrEqual(127);
+      if (rows <= 4) {
+        a.arena.qlinear(a.x, rows, a.L, a.out);
+        b.arena.qlinear(b.x, rows, b.L, b.out);
+        const exact = exactly(w4, a.x, k, n, rows, a.L.scale);
+        a.out.forEach((v, i) => expect(Math.abs(v - exact[i])).toBeLessThan(1e-5 * Math.max(1, Math.abs(exact[i]))));
+        a.out.fill(0);
+      }
+      if (rows % 4) continue;
+      for (const m of [a, b]) m.arena.qgemm(m.q, rows, m.L, m.arena.quantRows(m.x, rows, k, rows, m.q), m.out);
+      expect(a.out.some((v) => v !== 0)).toBe(true);
+      expect(a.out).toEqual(b.out);
+    }
+  });
+
+  it('holds the ends of the range: no sum overflows', () => {
+    const [k, n] = [3072, 16];
+    for (const values of [0x00, 0xff]) for (const sign of [1, -1]) {
+      const { w4, a } = matrices(k, n, 1);
+      w4.forEach((_, i) => (w4[i] = i % 272 < 16 ? (i % 2 ? 127 : -127) : values));
+      a.L.sums!.fill(0);
+      for (let r = 0; r < k; r++) for (let c = 0; c < n; c++) a.L.sums![c] += raw4(w4, k, r, c);
+      a.x.forEach((_, i) => (a.x[i] = i === 7 ? -sign : sign * 3)); // all but one at an end, and a zero point in between
+      a.arena.qlinear(a.x, 1, a.L, a.out);
+      const exact = exactly(w4, a.x, k, n, 1, a.L.scale);
+      a.out.forEach((v, i) => expect(Math.abs(v - exact[i]) / Math.abs(exact[i])).toBeLessThan(1e-5));
+    }
+  });
+
+  it('refuses sizes it cannot expand', () => {
+    const { a } = matrices(64, 16, 4);
+    expect(() => a.arena.qlinear(a.x, 1, { ...a.L, w: a.L.w.subarray(16) }, a.out)).toThrow(/int4 sizes/);
+    expect(() => a.arena.qlinear(a.x, 1, a.L, a.out.subarray(0, 8))).toThrow(/qlinear sizes/);
+    expect(() => new SimdArena(1024, { maxK: 64, maxN: 16, kernel }).qlinear(a.x, 1, a.L, a.out)).toThrow();
+  });
+});
+
+describe('expand8', () => {
+  it('gives each int8 row times its scale', () => {
+    const [rows, n] = [7, 48];
+    const arena = new SimdArena(rows * n * 5 + rows * 4 + 256);
+    const q = arena.allocInt8(rows * n);
+    q.forEach((_, i) => (q[i] = (i * 2654435761) >>> 24));
+    const scale = arena.alloc(rows);
+    scale.forEach((_, i) => (scale[i] = 0.01 * (i + 1)));
+    const out = arena.alloc(rows * n);
+    arena.expand8(q, scale, rows, n, out);
+    expect(out).toEqual(Float32Array.from(q, (v, i) => v * scale[Math.floor(i / n)]));
   });
 });

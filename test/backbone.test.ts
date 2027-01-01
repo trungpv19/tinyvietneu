@@ -1,7 +1,8 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 import { describe, expect, it } from 'vitest';
 import * as ort from 'onnxruntime-web/wasm';
 import { BackboneDecoder } from '../src/backbone';
-import { Embedder, headsFromNpz, readNpz, speakerAnchor, type VoicePreset } from '../src/model';
+import { Embedder, headsFromArrays, readNpz, speakerAnchor, type VoicePreset } from '../src/model';
 import config from '../src/assets/config.json';
 import voices from '../src/assets/voices.json';
 import { fs, testData } from './data';
@@ -64,8 +65,35 @@ describe.skipIf(!prefillPath || !decodePath || !weightsPath)('BackboneDecoder, a
       });
     }
     console.log(`backbone vs ORT: mean |diff| ${(total / count).toExponential(1)}, max ${worst.toExponential(1)}`);
-    expect(total / count).toBeLessThan(1e-3);
+    expect(total / count).toBeLessThan(4e-3); // the cache is int8 here, floats there
     expect(worst).toBeLessThan(5e-2);
+  }, 120_000);
+
+  it('speaks a text the same whatever came before it (the cache is laid out anew for each)', () => {
+    const read = (p: string) => new Uint8Array(fs.readFileSync(p));
+    const [model, data] = [read(prefillPath), read(weightsPath)];
+    const shape = { layers: L, heads: 12, kvHeads: 4, headDim: 64, maxPositions: 256, prefillRows: 64 };
+    /** Prompt, then steps past multiples of 16, in a cache laid out for `room` steps: every hidden state. */
+    const speak = (decoder: BackboneDecoder, seed: number, T: number, steps: number, room?: number) => {
+      let s = seed;
+      const rows = (n: number) => Float32Array.from({ length: n * H }, () => ((s = (s * 1103515245 + 12345) % 2147483648) / 2147483648 - 0.5) * 0.4);
+      const prefill = decoder.prefillSteps(rows(T), T, room);
+      let r = prefill.next();
+      while (!r.done) r = prefill.next();
+      const states = [...r.value];
+      const out = new Float32Array(H);
+      for (let i = 0; i < steps; i++) {
+        decoder.step(rows(1), out);
+        states.push(...out);
+      }
+      return Float32Array.from(states);
+    };
+    const used = BackboneDecoder.load(model, data, shape);
+    speak(used, 3, 100, 40, 60);
+    const again = speak(used, 5, 27, 24, 30);
+    expect(again).toEqual(speak(BackboneDecoder.load(model, data, shape), 5, 27, 24, 30));
+    // A tight layout or the widest: the same positions, the same results.
+    expect(again).toEqual(speak(used, 5, 27, 24));
   }, 120_000);
 
   it('reads a prompt as the prefill graph does (own prefill), in one piece or several', async () => {
@@ -80,7 +108,7 @@ describe.skipIf(!prefillPath || !decodePath || !weightsPath)('BackboneDecoder, a
     const pieces = BackboneDecoder.load(prefillModel, data, { ...shape, prefillRows: 64 });
     // A real prompt: phonemes, then a voice's reference frames.
     const file = fs.readFileSync(headsPath);
-    const heads = headsFromNpz(readNpz(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer));
+    const heads = headsFromArrays(readNpz(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength) as ArrayBuffer));
     const preset = (voices.presets as Record<string, VoicePreset>)[voices.default_voice];
     const embedder = new Embedder(config, heads, speakerAnchor(heads, preset.speaker_emb));
     const run = async (x: Float32Array, T: number) => {
@@ -116,10 +144,10 @@ describe.skipIf(!prefillPath || !decodePath || !weightsPath)('BackboneDecoder, a
       console.log(`prefill T=${T}: ORT ${Math.round(ortMs)} ms, own ${Math.round(ownMs)} ms (1 thread). SNR (dB) own vs ORT: ${fmt(own)}; ORT nudged vs ORT: ${fmt(base)}`);
       expect(whole.position).toBe(T);
       expect(keys[0].length).toBe(4 * T * 64);
-      // The first layer, before rounding flips can add up: the same to float rounding.
-      expect(snr(keys[0], ref(1))).toBeGreaterThan(100);
-      expect(snr(values[0], ref(1 + L))).toBeGreaterThan(100);
-      for (const k of ['hidden', 'keys', 'values'] as const) expect(own[k]).toBeGreaterThan(Math.min(30, base[k] - 10));
+      // The first layer, before rounding flips can add up: the same to the cache's int8.
+      expect(snr(keys[0], ref(1))).toBeGreaterThan(38);
+      expect(snr(values[0], ref(1 + L))).toBeGreaterThan(38);
+      for (const k of ['hidden', 'keys', 'values'] as const) expect(own[k]).toBeGreaterThan(Math.min(30, base[k] - 3)); // no worse than that nudge
       expect(own.pieces).toBeGreaterThan(base.hidden - 10);
     }
   }, 300_000);

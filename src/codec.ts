@@ -1,9 +1,8 @@
+// Modified from vieneu-tts-web 0.5.0 (see NOTICE).
 // The MOSS audio codec, which turns frames of codes into 48 kHz audio (moss.ts runs it).
 //
 // It runs in a worker of its own (codec-worker.ts) while the next frames are generated: the
-// generation (acoustic.ts, backbone.ts) keeps one core busy, the codec another (on a phone
-// with two fast cores, the second). Where a worker cannot start another, it runs in place,
-// between frames.
+// generation (acoustic.ts, backbone.ts) keeps one core busy, the codec another.
 //
 // Tried and dropped:
 // - The codec on ONNX Runtime in a worker of its own while ONNX Runtime still ran the
@@ -13,14 +12,18 @@
 //   than its CPU) and the page crashed after a few calls. It also needs ONNX Runtime's
 //   WebGPU build (29 MB more WebAssembly).
 // - int8 matrix products: the audio changes (28-31 dB SNR with int8 weights; ~22 dB with
-//   7-bit inputs too). When this was tried they were no faster than fp32 either without
-//   relaxed SIMD (i32x4.dot_i16x8_s is three instructions on ARM: 30 GMAC/s on an M4 both
-//   ways); simd.ts's 'extmul' kernel has since doubled that, the audio would still change.
-//   With relaxed SIMD the fp32 products fuse their multiply-adds (x1.7), which Safari on
-//   iOS 26 does not have.
+//   7-bit inputs too). The weights are kept in int8 for memory, but multiplied as floats.
 
 import { MossDecoder } from './moss';
+import type { PackSource, PackTensor } from './model-pack';
 import type { Int8Kernel } from './simd';
+
+/** A transformer of the decoder: its layers, and the positions each sees back. `decoder`: its module in the graph. */
+export interface CodecStage {
+  layers: number;
+  context: number;
+  decoder?: number;
+}
 
 /** The streaming decoder's state tensors (codec_browser_onnx_meta.json, streaming_decode). */
 export interface CodecSpec {
@@ -93,9 +96,10 @@ export class LocalCodec implements Codec {
 export type CodecRequest =
   | {
       type: 'init';
-      model: ArrayBuffer;
-      data: ArrayBuffer;
-      spec: CodecSpec;
+      /** Its weights in the model pack, where that is, and its transformers. */
+      tensors: PackTensor[];
+      source: PackSource;
+      stages: CodecStage[];
       /** Most frames a call decodes. */
       maxFrames: number;
       /** The model worker's int8 kernel (simd.ts useInt8Kernel): with a relaxed one, sgemm fuses its multiply-adds. */
@@ -120,7 +124,7 @@ export class CodecWorker implements Codec {
   private constructor(private readonly worker: Worker) {}
 
   /**
-   * Starts `worker` (codec-worker.ts) with the codec's files (handed over, not copied).
+   * Starts `worker` (codec-worker.ts) on the codec, whose weights it reads by itself.
    * `onBroken`: the worker died later (e.g. out of memory). The caller makes the worker:
    * its URL is relative to the caller's module.
    */
@@ -155,7 +159,7 @@ export class CodecWorker implements Codec {
         else reject(err);
       };
       const msg: CodecRequest = { type: 'init', ...init };
-      worker.postMessage(msg, [init.model, init.data]);
+      worker.postMessage(msg);
     });
   }
 
